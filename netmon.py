@@ -1460,6 +1460,7 @@ PAGE = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>netmon 🛡️</title>
 <meta name="theme-color" content="#0b1017">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect x='3' y='3' width='58' height='58' rx='15' fill='%230b1a17'/%3E%3Crect x='3' y='3' width='58' height='58' rx='15' fill='none' stroke='%2314e0b1' stroke-opacity='.55' stroke-width='2'/%3E%3Cg fill='none' stroke='%2338e1c6' stroke-width='3' stroke-linecap='round'%3E%3Cpath d='M24 20a17 17 0 0 0 0 24'/%3E%3Cpath d='M40 20a17 17 0 0 1 0 24'/%3E%3Cpath d='M29 25a10 10 0 0 0 0 14'/%3E%3Cpath d='M35 25a10 10 0 0 1 0 14'/%3E%3C/g%3E%3Ccircle cx='32' cy='32' r='4' fill='%235ff0c4'/%3E%3C/svg%3E">
 <link rel="manifest" href="/manifest.webmanifest">
 <style>
   :root { color-scheme: dark; --bg:#05070b; --surface:#0c1016; --line:#1b2230; --soft:#141821; --text:#f7faf9; --muted:#8a96a8; --teal:#38e1c6; --green:#4fe0a6; --orange:#f0b96f; --purple:#b0a3ff; --red:#ff7b86; --shadow:0 24px 80px #00000066; --hx-mint:#14e0b1; --hx-blue:#4f8cff; --hx-violet:#a06bff; --hx-gold:#ffc247; --hx-rose:#ff5d8f; }
@@ -1472,9 +1473,9 @@ PAGE = """<!doctype html>
   .app { max-width: 1180px; margin: 0 auto; padding: 0 18px 24px; }
   .topbar { display:flex; align-items:center; justify-content:space-between; height: 72px; border-bottom:1px solid var(--soft); gap: 12px; flex-wrap: wrap; }
   .brand { display:flex; align-items:center; gap:10px; font:700 20px 'Space Grotesk',sans-serif; letter-spacing:-.4px; }
-  .brand-mark { display:inline-flex; align-items:end; gap:2px; width:26px; height:26px; padding:5px; border-radius:8px; background:#1b8e7a; transform:rotate(-7deg); box-shadow:0 7px 20px #1b8e7a3d; }
-  .brand-mark i { display:block; width:4px; border-radius:4px; background:#d7fff5; }
-  .brand-mark i:nth-child(1){height:8px} .brand-mark i:nth-child(2){height:13px} .brand-mark i:nth-child(3){height:17px}
+  .brand-logo { display:inline-flex; width:32px; height:32px; }
+  .brand-logo svg { width:100%; height:100%; display:block; animation: logoGlow 4s ease-in-out infinite; }
+  @keyframes logoGlow { 0%,100% { filter: drop-shadow(0 0 3px rgba(20,224,177,.25)); } 50% { filter: drop-shadow(0 0 10px rgba(20,224,177,.6)); } }
   .live { display:flex; align-items:center; gap:6px; padding:5px 8px; color:#70d3b9; border:1px solid #255449; border-radius:20px; font-size:8px; font-weight:700; letter-spacing:.8px; }
   .live i { width:5px; height:5px; border-radius:50%; background:var(--teal); box-shadow:0 0 12px #54d6b699; }
   .top-actions { display:flex; align-items:center; gap:8px; flex-wrap: wrap; }
@@ -1665,7 +1666,7 @@ PAGE = """<!doctype html>
 <body>
 <div class="app">
   <header class="topbar">
-    <div class="brand"><span class="brand-mark"><i></i><i></i><i></i></span>netmon</div>
+    <div class="brand"><span class="brand-logo"><svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs><linearGradient id="nbGrad" x1="0" y1="0" x2="64" y2="64"><stop offset="0" stop-color="#0f2b26"/><stop offset="1" stop-color="#06110f"/></linearGradient></defs><rect x="3" y="3" width="58" height="58" rx="15" fill="url(#nbGrad)"/><rect x="3" y="3" width="58" height="58" rx="15" fill="none" stroke="#14e0b1" stroke-opacity=".55" stroke-width="2"/><g fill="none" stroke="#38e1c6" stroke-width="3" stroke-linecap="round"><path d="M24 20a17 17 0 0 0 0 24"/><path d="M40 20a17 17 0 0 1 0 24"/><path d="M29 25a10 10 0 0 0 0 14"/><path d="M35 25a10 10 0 0 1 0 14"/></g><circle cx="32" cy="32" r="4" fill="#5ff0c4"/></svg></span>netmon</div>
     <div class="live"><i></i> EN DIRECT</div>
     <div class="top-actions">
       <button id="refreshBtn" class="btn" type="button" title="Rafraîchir">↻</button>
@@ -2425,7 +2426,32 @@ window.addEventListener("resize", renderChart);
 
 class WebHandler(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path == "/api/state":
+        if self.path == "/manifest.webmanifest":
+            icon = (
+                "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' "
+                "viewBox='0 0 64 64'%3E%3Crect x='3' y='3' width='58' height='58' "
+                "rx='15' fill='%230b1a17'/%3E%3Cg fill='none' stroke='%2338e1c6' "
+                "stroke-width='3' stroke-linecap='round'%3E%3Cpath d='M24 20a17 17 0 0 0 0 24'/%3E"
+                "%3Cpath d='M40 20a17 17 0 0 1 0 24'/%3E%3Cpath d='M29 25a10 10 0 0 0 0 14'/%3E"
+                "%3Cpath d='M35 25a10 10 0 0 1 0 14'/%3E%3C/g%3E%3Ccircle cx='32' cy='32' r='4' "
+                "fill='%235ff0c4'/%3E%3C/svg%3E"
+            )
+            manifest = {
+                "name": "netmon — radar réseau",
+                "short_name": "netmon",
+                "description": "Bouclier SOC — surveillance réseau 24/7",
+                "start_url": "/",
+                "display": "standalone",
+                "background_color": "#05070b",
+                "theme_color": "#0b1017",
+                "icons": [{"src": icon, "sizes": "any", "type": "image/svg+xml"}],
+            }
+            body = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/manifest+json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/api/state":
             aliases = load_aliases()
             devices = {
                 mac: {**rec, "alias": aliases.get(mac, "")}
