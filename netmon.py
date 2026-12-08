@@ -1550,6 +1550,14 @@ PAGE = """<!doctype html>
   .stat b { font-variant-numeric: tabular-nums; }
   body.theme-light #threatBadge.crit { animation: none; }
 
+  .tabs { display:flex; gap:8px; margin:0 0 14px; flex-wrap:wrap; }
+  .tab { padding:8px 14px; border-radius:10px; border:1px solid #243142; background:linear-gradient(180deg,#161e2a,#0d131c); color:#a7b4c7; font-size:11px; font-weight:700; transition:transform .16s,border-color .16s,box-shadow .16s,color .16s; }
+  .tab:hover { color:#eaf6ff; border-color:rgba(20,224,177,.55); transform:translateY(-1px); box-shadow:0 10px 24px -14px rgba(20,224,177,.8); }
+  .tab.active { color:#09211b; background:var(--teal); border-color:transparent; }
+  body.theme-light .tab { background:#ffffff; border-color:var(--line); color:#475569; }
+  body.theme-light .tab.active { color:#ffffff; background:var(--teal); }
+  [hidden] { display:none !important; }
+
   @media (max-width:760px) {
     .app { padding: 0 12px 20px; }
     .topbar { height: auto; padding: 10px 0; }
@@ -1674,8 +1682,13 @@ PAGE = """<!doctype html>
     <div class="stat" data-stat="threat" tabindex="0" role="button"><span>Niveau de menace</span><b id="statThreat">—</b><small>SOC · cliquer</small></div>
   </div>
 
+  <nav class="tabs">
+    <button class="tab active" data-tab="overview" type="button">📡 Vue d'ensemble</button>
+    <button class="tab" data-tab="devices" type="button">🕵️ Appareils</button>
+    <button class="tab" data-tab="activity" type="button">📈 Activité</button>
+  </nav>
 
-  <section class="panel" id="socPanel">
+  <section class="panel" id="socPanel" data-tab="overview">
     <div class="panel-head">
       <div>
         <p class="eyebrow">SÉCURITÉ</p>
@@ -1708,7 +1721,7 @@ PAGE = """<!doctype html>
     </div>
   </section>
 
-  <section class="panel">
+  <section class="panel" data-tab="devices">
     <div class="panel-head">
       <div>
         <p class="eyebrow">RÉSEAU</p>
@@ -1725,7 +1738,7 @@ PAGE = """<!doctype html>
     <div id="devicesWrap"></div>
   </section>
 
-  <section class="panel">
+  <section class="panel" data-tab="devices">
     <div class="panel-head">
       <div>
         <p class="eyebrow">GUIDE</p>
@@ -1750,7 +1763,7 @@ PAGE = """<!doctype html>
     <p class="muted" style="margin-top:8px">🟢 Faible = normal · 🟡 Moyen = à surveiller · ⚠️ Élevé = à fermer si inutile</p>
   </section>
 
-  <section class="panel">
+  <section class="panel" data-tab="activity">
     <div class="panel-head">
       <div>
         <p class="eyebrow">PRÉSENCE</p>
@@ -1760,7 +1773,7 @@ PAGE = """<!doctype html>
     <div class="chart-wrap"><canvas id="chart"></canvas></div>
   </section>
 
-  <section class="panel">
+  <section class="panel" data-tab="activity">
     <div class="panel-head">
       <div>
         <p class="eyebrow">HISTORIQUE</p>
@@ -2166,6 +2179,13 @@ document.querySelectorAll(".stat[data-stat]").forEach(el => {
   el.addEventListener("click", () => openStat(el.dataset.stat));
   el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openStat(el.dataset.stat); } });
 });
+
+function switchTab(name) {
+  document.querySelectorAll('section[data-tab]').forEach(el => { el.hidden = el.dataset.tab !== name; });
+  document.querySelectorAll('.tab').forEach(b => { b.classList.toggle('active', b.dataset.tab === name); });
+}
+document.querySelectorAll('.tab').forEach(b => { b.addEventListener('click', () => switchTab(b.dataset.tab)); });
+switchTab('overview');
 
 async function loadState() {
   try {
