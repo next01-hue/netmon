@@ -2184,9 +2184,10 @@ document.querySelectorAll(".stat[data-stat]").forEach(el => {
 function switchTab(name) {
   document.querySelectorAll('section[data-tab]').forEach(el => { el.hidden = el.dataset.tab !== name; });
   document.querySelectorAll('.tab').forEach(b => { b.classList.toggle('active', b.dataset.tab === name); });
+  try { localStorage.setItem("netmon-tab", name); } catch {}
 }
 document.querySelectorAll('.tab').forEach(b => { b.addEventListener('click', () => switchTab(b.dataset.tab)); });
-switchTab('overview');
+switchTab((() => { try { return localStorage.getItem("netmon-tab") || "overview"; } catch { return "overview"; } })());
 
 async function loadState() {
   try {

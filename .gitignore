@@ -14,3 +14,4 @@ __pycache__/
 aliases.json
 ports.json
 gw.json
+netmon.log
