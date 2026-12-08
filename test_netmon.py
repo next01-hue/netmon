@@ -21,9 +21,12 @@ class IsolateFiles(unittest.TestCase):
         netmon.PORTS_FILE = tmp / "ports.json"
         netmon.HISTORY_FILE = tmp / "history.jsonl"
         netmon.GWSTATE_FILE = tmp / "gw.json"
+        netmon.DNSSTATE_FILE = tmp / "dns.json"
         netmon.EXPORT_DIR = tmp / "export"
+        netmon.LAST_ALERTS = {}
 
     def tearDown(self):
+        netmon.LAST_ALERTS = {}
         self.tmp.cleanup()
 
 
@@ -145,6 +148,72 @@ class TestExport(IsolateFiles):
         self.assertIn("devices", data)
         self.assertIn("aliases", data)
         self.assertIn("ports", data)
+
+
+class TestAlertes(unittest.TestCase):
+    """Cooldown anti-doublon + détection d'anomalies."""
+
+    def setUp(self):
+        netmon.LAST_ALERTS = {}
+
+    def tearDown(self):
+        netmon.LAST_ALERTS = {}
+
+    def test_alert_fresh_dedup(self):
+        self.assertTrue(netmon.alert_fresh("test_key"))
+        self.assertFalse(netmon.alert_fresh("test_key"))  # même alerte → cooldown
+        netmon.LAST_ALERTS["test_key"] = netmon.time.time() - netmon.ALERT_COOLDOWN - 10
+        self.assertTrue(netmon.alert_fresh("test_key"))  # cooldown écoulé → re-joue
+
+    def test_ids_check_ports_nouveau_port(self):
+        events = []
+        netmon.ids_check_ports(
+            {"ids": {"suspicious_ports": [23]}}, "192.168.1.42", "AA:BB:CC:DD:EE:FF",
+            [("22", "ssh", ""), ("23", "telnet", "")], [], events,
+        )
+        self.assertTrue(any(e["type"] == "suspicious_port" for e in events))
+
+    def test_ids_check_ports_port_ferme(self):
+        events = []
+        netmon.ids_check_ports(
+            {"ids": {"suspicious_ports": []}}, "192.168.1.42", "AA:BB:CC:DD:EE:FF",
+            [("22", "ssh", "")], [("23", "telnet", "")], events,
+        )
+        self.assertTrue(any(e["type"] == "port_closed" for e in events))
+
+    def test_mac_change_detecte(self):
+        netmon.SCAN_CYCLE = 1
+        events = []
+        netmon.ids_check_known_changes(
+            {"ids": {"watch_known": True, "rescan_every": 2}},
+            {"BB:BB:BB:BB:BB:BB": {"ip": "192.168.1.50"}},
+            {"AA:AA:AA:AA:AA:AA": {"ip": "192.168.1.50"}},
+            events,
+        )
+        self.assertTrue(any(e["type"] == "mac_changed" for e in events))
+
+    def test_ip_change_detecte(self):
+        netmon.SCAN_CYCLE = 1
+        events = []
+        netmon.ids_check_known_changes(
+            {"ids": {"watch_known": True, "rescan_every": 2}},
+            {"AA:AA:AA:AA:AA:AA": {"ip": "192.168.1.99"}},
+            {"AA:AA:AA:AA:AA:AA": {"ip": "192.168.1.50"}},
+            events,
+        )
+        self.assertTrue(any(e["type"] == "ip_changed" for e in events))
+
+
+class TestReseau(unittest.TestCase):
+    def test_networks_override(self):
+        self.assertEqual(
+            ["10.0.0.0/24", "192.168.1.0/24"],
+            netmon.networks_to_scan({"networks": ["10.0.0.0/24", "192.168.1.0/24"]}),
+        )
+
+    def test_networks_vide_auto(self):
+        # sans override → auto-détection (dans cet environnement : au moins un réseau)
+        self.assertTrue(len(netmon.networks_to_scan({})) >= 1)
 
 
 if __name__ == "__main__":

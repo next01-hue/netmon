@@ -9,14 +9,20 @@
     "ping_ttl": true,
     "compare_gateway": true
   },
+  "networks": [],
   "ids": {
     "enabled": true,
     "watch_known": true,
     "rescan_every": 2,
     "gateway_watch": true,
+    "dns_watch": true,
     "suspicious_ports": [21, 23, 445, 3389, 5555, 5060],
     "timeout_sec": 120,
     "known_scan_args": ["-sT", "--top-ports", "100"]
+  },
+  "soc": {
+    "enabled": true,
+    "digest_hour": 8
   },
   "port_scan": {
     "enabled": true,

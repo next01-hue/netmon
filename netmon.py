@@ -32,6 +32,7 @@ Utilisation :
 import argparse
 import csv
 import html
+import ipaddress
 import json
 import re
 import shutil
@@ -54,6 +55,7 @@ HISTORY_FILE = BASE_DIR / "history.jsonl"
 ALIAS_FILE = BASE_DIR / "aliases.json"
 PORTS_FILE = BASE_DIR / "ports.json"
 GWSTATE_FILE = BASE_DIR / "gw.json"
+DNSSTATE_FILE = BASE_DIR / "dns.json"
 EXPORT_DIR = BASE_DIR / "export"
 
 # État partagé entre le daemon de scan et le bot Telegram
@@ -61,6 +63,9 @@ SCAN_LOCK = threading.Lock()
 LAST_STATE = {"ts": "", "online": 0}
 TP_OFFSET = 0  # offset de lecture des updates Telegram
 SCAN_CYCLE = 0  # compteur de cycles pour l'IDS
+LAST_ALERTS = {}  # clé d'alerte → ts (epoch) pour le cooldown anti-doublon
+LAST_DIGEST = {"day": ""}  # date du dernier digest envoyé (YYYY-MM-DD)
+ALERT_COOLDOWN = 3600  # secondes entre deux répétitions de la même alerte
 
 # ---------------------------------------------------------------- config
 
@@ -126,6 +131,53 @@ def load_history(limit=200):
 
 
 # ---------------------------------------------------------------- scan
+
+
+def detect_subnets():
+    """Détection des sous-réseaux LAN actifs (WiFi, LTE/WWAN, Ethernet) via `ip addr`.
+
+    Permet de surveiller « peu importe le wifi ou la data mobile ».
+    Retombe sur 192.168.1.0/24 si rien ne peut être détecté.
+    """
+    subnets = []
+    try:
+        out = subprocess.run(
+            ["ip", "-o", "-f", "addr", "show"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout
+        for line in out.splitlines():
+            f = line.split()
+            if len(f) < 4 or f[2] != "inet":
+                continue  # on ignore le IPv6
+            addr = f[3]
+            if "/" not in addr:
+                continue
+            try:
+                net = ipaddress.ip_network(addr, strict=False)
+            except ValueError:
+                continue
+            if str(net) not in subnets:
+                subnets.append(str(net))
+    except Exception:
+        pass
+    return subnets or ["192.168.1.0/24"]
+
+
+def networks_to_scan(config):
+    """Réseaux à surveiller : override `networks`, sinon `network`, sinon auto-détection."""
+    nets = []
+    raw = config.get("networks") or (
+        [config.get("network")] if config.get("network") else []
+    )
+    if isinstance(raw, str):
+        raw = [raw]
+    for n in raw or []:
+        n = str(n).strip()
+        if n and n not in nets:
+            nets.append(n)
+    if not nets:
+        nets = detect_subnets()
+    return nets
 
 
 def parse_nmap(output):
@@ -313,6 +365,15 @@ def ids_gateway_guard(config, ids_events):
             "msg": (f"MAC de la passerelle {ip} a changé : "
                     f"{old_mac} → {mac} (attaque ARP-spoofing possible ?)"),
         })
+    old_ip = state.get("ip", "")
+    if old_ip and old_ip != ip:
+        if alert_fresh(f"gateway_ip:{old_ip}->{ip}"):
+            ids_events.append({
+                "level": "CRIT",
+                "type": "gateway_ip_change",
+                "msg": (f"IP de la passerelle {old_ip} → {ip} "
+                        f"(changement de routeur ?)"),
+            })
     state.update(ip=ip, mac=mac)
     GWSTATE_FILE.write_text(json.dumps(state, indent=2))
 
@@ -327,6 +388,8 @@ def ids_check_ports(config, ip, mac, entries, prior_ports, ids_events, warn_new=
     for port, service, _version in entries:
         ports_now.append(f"{port}/tcp {service}")
         if int(port) in suspicious:
+            if not alert_fresh(f"suspicious:{ip}:{port}"):
+                continue
             ids_events.append({
                 "level": "CRIT",
                 "type": "suspicious_port",
@@ -334,15 +397,117 @@ def ids_check_ports(config, ip, mac, entries, prior_ports, ids_events, warn_new=
                         + (f" ({alias})" if alias else "")),
             })
     if warn_new:
+        known_refs = set(prior_ports or [])
         for ref in ports_now:
-            if ref not in prior_ports:
+            if ref in known_refs:
+                continue  # port connu et toujours ouvert → rien à signaler
+            if not alert_fresh(f"new_port:{ip}:{ref}"):
+                continue
+            ids_events.append({
+                "level": "WARN",
+                "type": "new_port",
+                "msg": (f"nouveau port ouvert sur {ip}"
+                        + (f" ({alias})" if alias else "") + f" : {ref}"),
+            })
+    # ports qui disparaissent (fermeture / arrêt) → alerte INFO/WARN
+    for ref in prior_ports or []:
+        if ref in ports_now:
+            continue
+        if not alert_fresh(f"port_closed:{ip}:{ref}"):
+            continue
+        ids_events.append({
+            "level": "WARN",
+            "type": "port_closed",
+            "msg": (f"port {ref} fermé sur {ip}"
+                    + (f" ({alias})" if alias else "")),
+        })
+    return ports_now
+
+
+def alert_fresh(key, cooldown=ALERT_COOLDOWN):
+    """Cooldown anti-doublon : une même alerte (clé) n'est rejouée qu'après le cooldown."""
+    now = time.time()
+    last = LAST_ALERTS.get(key, 0.0)
+    if now - last < cooldown:
+        return False
+    LAST_ALERTS[key] = now
+    return True
+
+
+def read_dns_servers():
+    """Liste les serveurs DNS visibles (resolv.conf). [] si indisponible."""
+    servers = []
+    try:
+        for line in Path("/etc/resolv.conf").read_text().splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].lower() == "nameserver":
+                srv = parts[1]
+                if srv not in servers:
+                    servers.append(srv)
+    except Exception:
+        return []
+    return servers
+
+
+def ids_check_dns(config, ids_events):
+    """Alerte CRIT si les DNS du réseau changent (détournement / rogue DNS)."""
+    cfg = config.get("ids", {})
+    if not cfg.get("dns_watch", True):
+        return
+    servers = read_dns_servers()
+    if not servers:
+        return
+    state = {}
+    if DNSSTATE_FILE.exists():
+        try:
+            state = json.loads(DNSSTATE_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            state = {}
+    old = state.get("servers") or []
+    if old and old != servers:
+        if alert_fresh("dns_change"):
+            ids_events.append({
+                "level": "CRIT",
+                "type": "dns_change",
+                "msg": (f"DNS modifié : {', '.join(old)} → {', '.join(servers)} "
+                        f"(détournement / rogue DNS possible ?)"),
+            })
+    state["servers"] = servers
+    DNSSTATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def ids_check_known_changes(config, current, baseline, ids_events):
+    """Anomalies sur les appareils CONNUS : IP déplacée, MAC changée."""
+    cfg = config.get("ids", {})
+    if not cfg.get("watch_known", True):
+        return
+    every = max(int(cfg.get("rescan_every", 2)), 1)
+    if SCAN_CYCLE % every != 1:
+        return
+    ip_to_mac = {info["ip"]: mac for mac, info in current.items() if info.get("ip")}
+    for mac, rec in baseline.items():
+        if not isinstance(rec, dict) or not rec.get("ip"):
+            continue
+        now_mac = ip_to_mac.get(rec["ip"])
+        if now_mac and now_mac != mac:
+            if alert_fresh(f"mac_changed:{rec['ip']}"):
                 ids_events.append({
                     "level": "WARN",
-                    "type": "new_port",
-                    "msg": (f"nouveau port ouvert sur {ip}"
-                            + (f" ({alias})" if alias else "") + f" : {ref}"),
+                    "type": "mac_changed",
+                    "msg": (f"MAC de {rec['ip']} a changé : {mac} → {now_mac} "
+                            f"(randomisation / usurpation ?)"),
                 })
-    return ports_now
+        # IP réassignée sur un même appareil connu → changement notable
+        if mac in current:
+            cur_ip = current[mac].get("ip")
+            if rec.get("ip") and rec["ip"] != cur_ip:
+                if alert_fresh(f"ip_changed:{mac}"):
+                    ids_events.append({
+                        "level": "WARN",
+                        "type": "ip_changed",
+                        "msg": (f"IP de l'appareil {mac} a changé : "
+                                f"{rec['ip']} → {cur_ip}"),
+                    })
 
 
 # ---------------------------------------------------------------- enrich
@@ -624,6 +789,27 @@ def send_telegram_document(config, path, caption=""):
         return False
 
 
+
+def android_notify(title, content):
+    """Notification native Android via Termux:API (silencieux si absent)."""
+    binary = shutil.which("termux-notification") or "/data/data/com.termux/files/usr/bin/termux-notification"
+    if not __import__("os").path.exists(binary):
+        return False
+    plain = re.sub(r"<[^>]+>", " ", content)
+    plain = re.sub(r"\s+", " ", plain).strip()[:240]
+    try:
+        # Clic sur la notification → ouvre le dashboard netmon.
+        # Action exécutée par Termux sans PATH : chemins absolus obligatoires.
+        action = ('PATH=/data/data/com.termux/files/usr/bin am start --user 0 '
+                  '-a android.intent.action.VIEW -d "http://127.0.0.1:8080"')
+        subprocess.run([binary, "--title", title[:60], "--content", plain, "--id", "7373",
+                        "--priority", "high", "--vibrate", "300", "--action", action],
+                       timeout=15, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except Exception:
+        return False
+
+
 def export_devices_csv(path):
     """Baseline + dossiers enrichis → tableau CSV lisible."""
     devices = load_baseline()
@@ -689,13 +875,19 @@ def describe(mac, info):
 
 
 def run_scan(config, baseline):
-    """Point d'entrée de scan : thread-safe (daemon et bot cohabitent)."""
+    """Point d'entrée de scan : thread-safe (daemon et bot cohabitent).
+
+    Parcourt toutes les interfaces actives détectées (WiFi, LTE/WWAN, Ethernet).
+    """
     with SCAN_LOCK:
-        return _scan_inner(config, baseline)
+        results = []
+        for network in networks_to_scan(config):
+            results.append(_scan_once(config, baseline, network))
+        return results[-1] if results else {}
 
 
-def _scan_inner(config, baseline):
-    network = config["network"]
+def _scan_once(config, baseline, network):
+    """Scan d'un réseau donné → {mac: {"ip":..., "vendor":...}}."""
     print(f"[*] Scan de {network} ...")
     current = scan_network(network)
     print(f"[*] {len(current)} appareil(s) en ligne.")
@@ -707,6 +899,7 @@ def _scan_inner(config, baseline):
     history_entry = {
         "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "online": len(current),
+        "online_ips": sorted(info["ip"] for info in current.values()),
         "new": [],
         "vanished": [info["ip"] for info in vanished.values()],
         "ids": ids_events,
@@ -717,6 +910,8 @@ def _scan_inner(config, baseline):
     SCAN_CYCLE += 1
     if ids_cfg.get("enabled", True):
         ids_gateway_guard(config, ids_events)
+        ids_check_dns(config, ids_events)
+        ids_check_known_changes(config, current, baseline, ids_events)
 
     if new_devices:
         lines = "\n".join(describe(mac, info) for mac, info in new_devices.items())
@@ -822,6 +1017,9 @@ def _scan_inner(config, baseline):
 
     for msg in messages:
         send_telegram(config, msg)
+        # Notification Android native (Termux:API)
+        title = msg.splitlines()[0].replace("<b>", "").replace("</b>", "")[:60] or "netmon"
+        android_notify(title, msg)
 
     # Suivi de présence : first_seen / last_seen / compteur, sans écraser
     # les dossiers enrichis déjà enregistrés.
@@ -841,15 +1039,62 @@ def _scan_inner(config, baseline):
     return current
 
 
+def compose_daily_digest(config):
+    """Compose le digest quotidien : résumé des scans + alertes IDS."""
+    hist = load_history(200)
+    scans = [h for h in hist if h.get("ts")]
+    news = [n for h in hist for n in h.get("new") or []]
+    events = [e for h in hist for e in h.get("ids") or []]
+    crits = [e for e in events if e.get("level") == "CRIT"]
+    warns = [e for e in events if e.get("level") == "WARN"]
+    lines = [
+        f"📅 <b>Digest journalier netmon</b> — {datetime.now().strftime('%Y-%m-%d')}",
+        f"🕐 Scans enregistrés : {len(scans)}",
+        f"📱 Nouveaux appareils détectés (historique) : {len(news)}",
+        f"🛡️ Alertes IDS : {len(events)} (🔴 {len(crits)} critiques · 🟠 {len(warns)} warnings)",
+    ]
+    if news:
+        lines.append("🚨 Nouveaux (derniers) : " + ", ".join(
+            f"<code>{html.escape(str(n.get('ip') or '?'))}</code>" for n in news[-5:]
+        ))
+    if crits:
+        lines.append("🔴 Dernières critiques :")
+        for e in crits[-5:]:
+            lines.append(f"• {html.escape(str(e.get('msg') or ''))}")
+    lines.append("🏛️ Tape /status, /events ou /scan pour intervenir en direct.")
+    return "\n".join(lines)
+
+
+def send_daily_digest(config):
+    """Envoie le digest quotidien sur Telegram (+ notification Android)."""
+    msg = compose_daily_digest(config)
+    send_telegram(config, msg)
+    title = msg.splitlines()[0].replace("<b>", "").replace("</b>", "")[:60] or "netmon"
+    android_notify(title, msg)
+    LAST_DIGEST["day"] = datetime.now().strftime("%Y-%m-%d")
+
+
 def run_daemon(config):
     interval = config.get("interval_sec", 300)
+    soc_cfg = config.get("soc", {})
+    digest_hour = int(soc_cfg.get("digest_hour", 8))
     print(f"[*] Mode daemon : scan toutes les {interval} s. Ctrl+C pour arrêter.")
     baseline = load_baseline()
+    last_digest_day = ""
     while True:
         try:
             run_scan(config, baseline)
         except Exception as exc:
             print(f"[!] Erreur pendant le scan : {exc}")
+        now = datetime.now()
+        if soc_cfg.get("enabled", True) and now.hour >= digest_hour:
+            day = now.strftime("%Y-%m-%d")
+            if last_digest_day != day:
+                last_digest_day = day
+                try:
+                    send_daily_digest(config)
+                except Exception as exc:
+                    print(f"[!] Envoi digest : {exc}")
         time.sleep(interval)
 
 
@@ -881,6 +1126,85 @@ def telegram_get_updates(config, wait=15):
     return out
 
 
+
+def network_context(config):
+    devices = load_baseline()
+    hist = load_history(5)
+    last = hist[-1] if hist else {}
+    ports_base = load_ports_base()
+    events = [e for h in hist for e in h.get("ids", [])]
+    lines = []
+    lines.append(f"Appareils connus : {len(devices)}")
+    lines.append(f"Dernier scan : {last.get('ts', 'aucun')} — {last.get('online', 0)} en ligne, {len(last.get('new', []))} nouveau(x)")
+    # ports à risque
+    risky = []
+    for mac, rec in devices.items():
+        for port in (rec.get("ports") or ports_base.get(mac, {}).get("ports", []) or []):
+            num = None
+            try:
+                num = int(str(port).split("/")[0])
+            except ValueError:
+                pass
+            if num in (21, 23, 135, 139, 445, 3306, 3389, 5432, 5900, 6379, 27017):
+                risky.append((rec.get("ip", mac), num))
+    if risky:
+        lines.append("Ports à risque détectés : " + ", ".join(f"{ip}:{port}" for ip, port in risky[:8]))
+    else:
+        lines.append("Aucun port à haut risque détecté.")
+    if events:
+        lines.append(f"Événements IDS récents : {len(events)}")
+    return "\n".join(lines)
+
+
+def network_tips(config):
+    devices = load_baseline()
+    hist = load_history(5)
+    last = hist[-1] if hist else {}
+    tips = []
+    tips.append("🛡️ <b>Conseils pour sécuriser ton réseau</b>")
+    tips.append("• Change le mot de passe admin de ta box et désactive le WPS.")
+    tips.append("• Utilise WPA3 (ou WPA2 + mot de passe long) pour le Wi-Fi.")
+    tips.append("• Ferme les ports inutiles (21 FTP, 23 Telnet, 445 SMB, 3389 RDP).")
+    tips.append("• Garde le firmware de la box à jour.")
+    tips.append("• Surveille les nouveaux appareils : un inconnu = alerte immédiate.")
+    if (last.get("new") or []):
+        tips.append("• Des nouveaux appareils ont été détectés au dernier scan — vérifie qu'ils sont légitimes.")
+    if not devices:
+        tips.append("• Lance d'abord /scan pour établir la baseline.")
+    tips.append("\nTape /status, /devices, /info <ip>, /events ou /export pour plus de détails.")
+    return "\n".join(tips)
+
+
+def chat_reply(config, text):
+    low = text.lower()
+    if any(w in low for w in ("combien", "nombre", "appareil")):
+        n = len(load_baseline())
+        return f"📱 Tu as <b>{n}</b> appareil(s) connu(s) dans la baseline.\nTape /devices pour la liste."
+    if any(w in low for w in ("nouveau", "intrusion", "suspect")):
+        hist = load_history(1)
+        news = hist[0].get("new", []) if hist else []
+        if not news:
+            return "✅ Aucun nouvel appareil au dernier scan.\nJe t'alerterai sur Telegram si un inconnu se connecte."
+        lines = [f"• <code>{n['ip']}</code> {n.get('vendor','?')}" for n in news]
+        return "🚨 <b>Nouveaux appareils :</b>\n" + "\n".join(lines)
+    if any(w in low for w in ("port", "risque", "danger")):
+        return network_context(config) + "\n\n" + "Ports à haut risque : 21, 23, 445, 3306, 3389, 5900. Ferme-les si inutiles."
+    if any(w in low for w in ("conseil", "tip", "astuce", "aide", "help")):
+        return network_tips(config)
+    if any(w in low for w in ("statut", "status", "etat", "état")):
+        ctx = network_context(config)
+        return "📊 <b>Statut réseau</b>\n" + ctx
+    # défaut
+    return ("Je suis ton assistant réseau. Je peux t'aider avec :\n"
+            "• /status — état du réseau\n"
+            "• /devices — appareils connus\n"
+            "• /info <ip> — dossier détaillé\n"
+            "• /events — alertes IDS\n"
+            "• /scan — scan immédiat\n"
+            "• /export — export CSV/JSON\n\n"
+            "Ou pose-moi une question en français (ex. « combien d'appareils ? », « conseil sécurité »).")
+
+
 def bot_respond(config, chat_id, text):
     """Traite une commande Telegram (/scan, /status...) et répond."""
     cmd = text.split()[0].split("@")[0].lower()
@@ -896,7 +1220,11 @@ def bot_respond(config, chat_id, text):
             "/recent — 5 derniers scans\n"
             "/events — dernières alertes IDS\n"
             "/info <ip> — dossier détaillé d'un appareil 🕵️\n"
-            "/export — récupérer la base en document (csv ou json)"
+            "/tip — conseils de sécurité\n"
+            "/analyse — analyse complète du réseau\n"
+            "/digest — résumé quotidien SOC (scans + alertes)\n"
+            "/export — récupérer la base en document (csv ou json)\n"
+            "Ou écris en français : combien d'appareils, ports à risque, conseil…"
         ))
     elif cmd == "/status":
         if LAST_STATE["ts"]:
@@ -1060,8 +1388,20 @@ def bot_respond(config, chat_id, text):
         ok = send_telegram_document(config, path, caption="📦 Export netmon v4")
         if not ok:
             send_telegram(config, f"📄 Export écrit ici : {path}")
+    elif cmd == "/digest":
+        send_telegram(config, compose_daily_digest(config))
+    elif cmd in ("/tip", "/conseil", "/astuce"):
+        send_telegram(config, network_tips(config))
+    elif cmd in ("/analyse", "/analyse_reseau", "/analyse-reseau"):
+        send_telegram(config, "📊 <b>Analyse réseau</b>\n" + network_context(config) + "\n\n" + network_tips(config))
+    elif cmd in ("/aide",):
+        send_telegram(config, "🤖 <b>netmon — aide</b>\n"
+                      "/status /devices /info <ip> /events /scan /export /tip /analyse\n"
+                      "Ou écris en français : « combien d'appareils », « conseil sécurité », « ports à risque »…")
+    elif not text.startswith("/"):
+        send_telegram(config, chat_reply(config, text))
     else:
-        send_telegram(config, "🤔 Commande inconnue — /help pour la liste")
+        send_telegram(config, "🤔 Commande inconnue — /help pour la liste. Ou écris en français, je comprends plusieurs questions.")
 
 
 def run_bot(config):
@@ -1113,102 +1453,937 @@ PAGE = """<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>netmon 🛡️</title>
-<meta http-equiv="refresh" content="30">
+<meta name="theme-color" content="#0b1017">
+<link rel="manifest" href="/manifest.webmanifest">
 <style>
-  :root { color-scheme: dark; }
-  body { font-family: system-ui, sans-serif; background:#0d1117; color:#e6edf3;
-         margin: 0; padding: 1.2rem; }
-  h1 { font-size: 1.3rem; }  h2 { font-size: 1.05rem; margin-bottom: .3rem; }
-  .muted { color:#8b949e; font-size:.85rem; }
-  table { width:100%; border-collapse: collapse; margin: .6rem 0 1.4rem;
-          font-size:.9rem; }
-  th, td { text-align:left; padding:.45rem .55rem; border-bottom:1px solid #21262d; }
-  th { color:#8b949e; font-weight:600; }
-  .card { background:#161b22; border:1px solid #21262d; border-radius:10px;
-          padding:1rem; margin-bottom:1rem; }
-  .badge { background:#1f6feb22; color:#58a6ff; border-radius:6px;
-           padding:.1rem .45rem; font-size:.8rem; }
-  .ports { color:#7ee787; } .os { color:#ffa657; }
-  a { color:#58a6ff; }
+  :root { color-scheme: dark; --bg:#05070b; --surface:#0c1016; --line:#1b2230; --soft:#141821; --text:#f7faf9; --muted:#8a96a8; --teal:#38e1c6; --green:#4fe0a6; --orange:#f0b96f; --purple:#b0a3ff; --red:#ff7b86; --shadow:0 24px 80px #00000066; --hx-mint:#14e0b1; --hx-blue:#4f8cff; --hx-violet:#a06bff; --hx-gold:#ffc247; --hx-rose:#ff5d8f; }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; min-width: 320px; color: var(--text); background: var(--bg); font: 13px/1.45 'DM Sans', system-ui, sans-serif; }
+  button, a { font: inherit; }
+  button { border: 0; cursor: pointer; }
+  a { color: inherit; text-decoration: none; }
+  .app { max-width: 1180px; margin: 0 auto; padding: 0 18px 24px; }
+  .topbar { display:flex; align-items:center; justify-content:space-between; height: 72px; border-bottom:1px solid var(--soft); gap: 12px; flex-wrap: wrap; }
+  .brand { display:flex; align-items:center; gap:10px; font:700 20px 'Space Grotesk',sans-serif; letter-spacing:-.4px; }
+  .brand-mark { display:inline-flex; align-items:end; gap:2px; width:26px; height:26px; padding:5px; border-radius:8px; background:#1b8e7a; transform:rotate(-7deg); box-shadow:0 7px 20px #1b8e7a3d; }
+  .brand-mark i { display:block; width:4px; border-radius:4px; background:#d7fff5; }
+  .brand-mark i:nth-child(1){height:8px} .brand-mark i:nth-child(2){height:13px} .brand-mark i:nth-child(3){height:17px}
+  .live { display:flex; align-items:center; gap:6px; padding:5px 8px; color:#70d3b9; border:1px solid #255449; border-radius:20px; font-size:8px; font-weight:700; letter-spacing:.8px; }
+  .live i { width:5px; height:5px; border-radius:50%; background:var(--teal); box-shadow:0 0 12px #54d6b699; }
+  .top-actions { display:flex; align-items:center; gap:8px; flex-wrap: wrap; }
+  .top-actions button { position:relative; display:grid; place-items:center; width:38px; height:38px; padding:0; color:#a7b4c7; background:linear-gradient(180deg,#161e2a,#0d131c); border:1px solid #243142; border-radius:12px; transition:transform .16s,border-color .16s,box-shadow .16s,color .16s; }
+  .top-actions button:hover { color:#eaf6ff; border-color:rgba(20,224,177,.55); transform:translateY(-1px); box-shadow:0 10px 24px -14px rgba(20,224,177,.8); }
+  .top-actions button:active { transform:translateY(0) scale(.97); }
+  .top-actions .pill { width:auto; min-width:74px; padding:0 12px; font-size:10px; font-weight:800; letter-spacing:.08em; color:#9fe9d6; }
+  .top-actions .pill:hover { color:#04140f; background:linear-gradient(180deg,#5ff0c4,#14e0b1); border-color:transparent; }
+  .top-actions .top-avatar { width:36px; height:36px; border-radius:50%; font-size:12px; font-weight:800; color:#17130e; background:linear-gradient(135deg,#ffd39a,#db805e); border:1px solid rgba(255,211,154,.35); }
+  .hero { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:12px; margin:16px 0; }
+  .stat { border:1px solid var(--line); border-radius:14px; background:linear-gradient(145deg,#131820,#10141a); padding:14px; box-shadow:var(--shadow); }
+  .stat span { display:block; font-size:9.5px; letter-spacing:.06em; text-transform:uppercase; color:var(--muted); font-weight:700; }
+  .stat b { display:block; margin-top:6px; font:600 22px 'Space Grotesk',sans-serif; letter-spacing:-.6px; }
+  .stat small { display:block; margin-top:4px; color:#65707e; font-size:10px; }
+  .stat { cursor:pointer; transition:transform .16s,border-color .16s,box-shadow .16s; }
+  .stat:hover { transform:translateY(-2px); border-color:rgba(20,224,177,.5); box-shadow:0 12px 28px -18px rgba(20,224,177,.7); }
+  .stat:focus-visible { outline:2px solid var(--teal); outline-offset:2px; }
+  .panel { border:1px solid var(--line); border-radius:14px; background:linear-gradient(145deg,#131820,#10141a); box-shadow:var(--shadow); padding:16px; margin-bottom:14px; }
+  .panel-head { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; flex-wrap:wrap; margin-bottom:10px; }
+  .panel h2 { margin:3px 0 0; font:600 16px 'Space Grotesk',sans-serif; letter-spacing:-.3px; }
+  .eyebrow { margin:0; color:#687381; font-size:9px; font-weight:700; letter-spacing:1.35px; }
+  .toolbar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px; }
+  .toolbar input, .toolbar select { background:#0f1620; border:1px solid var(--line); border-radius:10px; padding:8px 10px; color:var(--text); font-size:12px; outline:none; }
+  .toolbar input:focus, .toolbar select:focus { border-color:var(--teal); box-shadow:0 0 0 3px #38e1c622; }
+  .btn { padding:8px 12px; border-radius:10px; background:linear-gradient(180deg,#161e2a,#0d131c); border:1px solid #243142; color:#a7b4c7; font-size:11px; font-weight:700; transition:transform .16s,border-color .16s,box-shadow .16s,color .16s; }
+  .btn:hover { color:#eaf6ff; border-color:rgba(20,224,177,.55); transform:translateY(-1px); box-shadow:0 10px 24px -14px rgba(20,224,177,.8); }
+  .btn:active { transform:translateY(0) scale(.97); }
+  .btn.primary { color:#09211b; background:var(--teal); border-color:transparent; }
+  .btn.primary:hover { filter:brightness(1.07); }
+  table { width:100%; border-collapse: collapse; font-size:11px; }
+  th, td { text-align:left; padding:.5rem .55rem; border-bottom:1px solid var(--soft); vertical-align:top; }
+  th { color:#687381; font-size:8.5px; text-transform:uppercase; letter-spacing:.9px; font-weight:700; }
+  tr:hover td { background:#141b24; }
+  .badge { display:inline-block; padding:3px 7px; border-radius:999px; font-size:9px; font-weight:800; letter-spacing:.04em; }
+  .badge.new { color:#04140f; background:linear-gradient(92deg,#14e0b1,#5ff0c4); }
+  .badge.type { color:#9fb0c6; background:#16212e; border:1px solid #22303f; }
+  .badge.os { color:#ffd479; background:rgba(255,196,71,.12); border:1px solid rgba(255,196,71,.25); }
+  code { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size:10.5px; color:#9fc0ff; }
+  .muted { color:var(--muted); font-size:10px; }
+  .chart-wrap { position:relative; height:200px; border:1px solid var(--line); border-radius:12px; background:#0b1118; overflow:hidden; }
+  .chart-wrap canvas { width:100%; height:100%; display:block; }
+  .device-card { border:1px solid #22303f; border-radius:12px; background:linear-gradient(180deg,#121924,#0e141d); padding:12px; margin-bottom:10px; }
+  .device-card-head { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px; }
+  .device-card-head b { font-size:12.5px; color:#eaf2ff; }
+  .device-card-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(120px,1fr)); gap:6px; margin-top:8px; }
+  .device-card-grid div { background:#0e151e; border:1px solid #1e2b3b; border-radius:8px; padding:6px 8px; }
+  .device-card-grid span { display:block; font-size:8.5px; text-transform:uppercase; letter-spacing:.05em; color:#66748a; }
+  .device-card-grid b { display:block; margin-top:2px; font-size:11px; color:#eaf2ff; font-variant-numeric:tabular-nums; }
+  .ports { color:#7ee787; font-size:10px; }
+  .os { color:#ffd479; font-size:10px; }
+  .history-detail { font-size:10px; color:#93a1b8; line-height:1.45; }
+  .empty { color:#6f8398; font-size:11px; padding:8px; text-align:center; }
+  .toast { position:fixed; right:16px; bottom:16px; z-index:5; max-width:320px; padding:10px 14px; color:#d8fff5; border:1px solid #346d60; border-radius:10px; background:#17352f; box-shadow:var(--shadow); font-size:11px; opacity:0; pointer-events:none; transform:translateY(10px); transition:.22s; }
+  .toast.visible { opacity:1; transform:translateY(0); }
+  .table-scroll { overflow:auto; border:1px solid var(--line); border-radius:12px; }
+  .table-scroll table { min-width: 980px; }
+  .table-scroll thead th { position:sticky; top:0; background:#0d1117; z-index:2; cursor:pointer; user-select:none; }
+  .table-scroll thead th:hover { color:#eaf6ff; }
+  .table-scroll thead th.sorted { color:var(--teal); }
+  .badge.risk-high { color:#fff; background:var(--hx-rose); }
+  .badge.risk-med { color:#1a0410; background:var(--hx-gold); }
+  .badge.risk-low { color:#04140f; background:var(--hx-mint); }
+  .port-count { font-family:'JetBrains Mono',monospace; font-size:10px; color:#9fc0ff; }
+  .footer { color:#5f6976; font-size:9px; margin-top:14px; display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+  .footer a { color:#8aa7a1; }
+  @media (max-width:760px) {
+    .app { padding: 0 12px 20px; }
+    .topbar { height: auto; padding: 10px 0; }
+    .panel { padding: 12px; }
+    table { font-size:10px; }
+    th, td { padding:.4rem .45rem; }
+  }
+  body.theme-light { --bg:#ffffff; --surface:#ffffff; --line:#e2e8f0; --soft:#f1f5f9; --text:#0a0a0a; --muted:#475569; --teal:#0f766e; --green:#15803d; --orange:#b45309; --purple:#6d28d9; --red:#dc2626; --shadow:0 24px 80px #0000000a; --hx-mint:#0284c7; --hx-blue:#1d4ed8; --hx-violet:#6d28d9; --hx-gold:#b45309; --hx-rose:#dc2626; }
+  body.theme-light .sidebar, body.theme-light .metric, body.theme-light .panel, body.theme-light .device-card, body.theme-light .toolbar input, body.theme-light .toolbar select { background:#ffffff; border-color:var(--line); color:var(--text); }
+  body.theme-light .top-actions button { background:linear-gradient(180deg,#ffffff,#f8fafc); border-color:var(--line); color:#475569; }
+  body.theme-light .top-actions button:hover { color:#0a0a0a; border-color:rgba(15,118,110,.55); }
+  body.theme-light .chart-wrap { background:#ffffff; border-color:var(--line); }
+  body.theme-light tr:hover td { background:#f8fafc; }
+  body.theme-light .device-card { background:linear-gradient(180deg,#ffffff,#f8fafc); }
+  body.theme-light .device-card-head b { color:#0a0a0a; }
+  body.theme-light .device-card-grid div { background:#f8fafc; border-color:var(--line); }
+  body.theme-light .device-card-grid span { color:#475569; }
+  body.theme-light .device-card-grid b { color:#0a0a0a; }
+
+  .soc-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:12px; }
+  .soc-card { border:1px solid #22303f; border-radius:12px; background:linear-gradient(180deg,#121924,#0e141d); padding:12px; }
+  .soc-card h3 { margin:0 0 8px; font-size:11px; letter-spacing:.06em; text-transform:uppercase; color:#9dabc2; font-weight:700; }
+  .soc-card.soc-wide { grid-column:1/-1; }
+  .soc-team { display:grid; gap:8px; }
+  .soc-member { display:flex; align-items:center; gap:10px; padding:8px 10px; border:1px solid #1e2b3b; border-radius:10px; background:#0e151e; }
+  .soc-member > span { font-size:18px; }
+  .soc-member div { flex:1; min-width:0; }
+  .soc-member b { display:block; font-size:11.5px; color:#eaf2ff; }
+  .soc-member small { display:block; font-size:9.5px; color:#7f8ca3; }
+  .soc-status { font-size:9px; font-weight:800; letter-spacing:.05em; text-transform:uppercase; padding:3px 7px; border-radius:999px; }
+  .soc-status.ok { color:#04140f; background:linear-gradient(92deg,#14e0b1,#5ff0c4); }
+  .soc-status.warn { color:#1a0410; background:linear-gradient(92deg,#ff5d8f,#ff9ab8); }
+  .soc-status-list { display:grid; gap:6px; }
+  .soc-status-row { display:flex; justify-content:space-between; gap:8px; padding:6px 8px; border:1px solid #1e2b3b; border-radius:8px; background:#0e151e; font-size:10.5px; }
+  .soc-status-row b { color:#eaf2ff; font-variant-numeric:tabular-nums; }
+  .soc-status-row .pos { color:var(--hx-mint); } .soc-status-row .neg { color:var(--hx-rose); }
+  .soc-events { display:grid; gap:6px; max-height:220px; overflow:auto; }
+  .soc-event { padding:8px 10px; border:1px solid #1e2b3b; border-radius:8px; background:#0e151e; font-size:10.5px; line-height:1.45; }
+  .soc-event.crit { border-color:rgba(255,93,143,.4); background:rgba(255,93,143,.06); }
+  .soc-event.warn { border-color:rgba(255,196,71,.3); }
+  .soc-event .soc-event-title { font-weight:700; color:#eaf2ff; }
+  .modal { position:fixed; inset:0; z-index:50; display:grid; place-items:center; padding:16px; }
+  .modal[hidden] { display:none; }
+  .modal-backdrop { position:absolute; inset:0; background:#05070a99; backdrop-filter:blur(4px); }
+  .modal-card { position:relative; z-index:1; width:min(560px,94vw); max-height:80vh; overflow:auto; border:1px solid #2c3542; border-radius:16px; background:#131820; padding:16px; box-shadow:0 30px 90px #0008; }
+  .modal-head { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:10px; }
+  .modal-head h3 { margin:0; font:600 16px 'Space Grotesk',sans-serif; }
+  .modal-body { font-size:11.5px; line-height:1.55; color:#b7c0ca; }
+  .modal-body .kv { display:flex; justify-content:space-between; gap:10px; padding:5px 0; border-bottom:1px dashed #1c2532; }
+  .modal-body .kv:last-child { border-bottom:0; }
+  .modal-body .kv b { color:#eaf2ff; font-variant-numeric:tabular-nums; }
+  .modal-body .kv span { color:#7f8ca3; }
+  .modal-body .ports { margin-top:8px; padding:8px 10px; border:1px solid #22303f; border-radius:8px; background:#0e151e; color:#7ee787; font-size:10.5px; }
+  .modal-body .notes { margin-top:8px; }
+  .modal-body .notes li { margin:3px 0; }
+  .device-row { cursor:pointer; }
+  .device-row:hover td { background:#141b24; }
+  body.theme-light .soc-card, body.theme-light .soc-member, body.theme-light .soc-status-row, body.theme-light .soc-event { background:#ffffff; border-color:#e2e8f0; }
+  body.theme-light .soc-member b, body.theme-light .soc-status-row b, body.theme-light .soc-event .soc-event-title { color:#0a0a0a; }
+  body.theme-light .soc-member small, body.theme-light .soc-status-row, body.theme-light .soc-event { color:#475569; }
+  body.theme-light .modal-card { background:#ffffff; color:#0a0a0a; border-color:#e2e8f0; }
+  body.theme-light .modal-body { color:#334155; }
+  body.theme-light .modal-body .kv { border-color:#e7ecf3; }
+  body.theme-light .modal-body .kv b { color:#0a0a0a; }
+  body.theme-light .modal-body .kv span { color:#475569; }
+  body.theme-light .modal-body .ports { background:#f8fafc; border-color:#e2e8f0; color:#0f766e; }
+
+  .form-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:8px; }
+  .form-grid label { display:grid; gap:4px; font-size:10px; color:#8a96a8; font-weight:700; text-transform:uppercase; letter-spacing:.05em; }
+  .form-grid input, .form-grid textarea { background:#0f1620; border:1px solid var(--line); border-radius:8px; padding:8px 9px; color:var(--text); font-size:12px; outline:none; font-family:inherit; }
+  .form-grid input:focus, .form-grid textarea:focus { border-color:var(--teal); box-shadow:0 0 0 3px #38e1c622; }
+  .form-grid .full { grid-column:1/-1; }
+  body.theme-light .form-grid input, body.theme-light .form-grid textarea { background:#ffffff; border-color:#e2e8f0; color:#0a0a0a; }
+
+
+  .port-guide { display:grid; gap:4px; }
+  .port-guide-row { display:grid; grid-template-columns:52px 90px 90px 1fr; gap:8px; align-items:center; padding:5px 8px; border:1px solid #1e2b3b; border-radius:8px; background:#0e151e; font-size:10.5px; }
+  .port-num { font-family:'JetBrains Mono',monospace; font-weight:700; color:#9fc0ff; }
+  .port-name { color:#eaf2ff; font-weight:600; }
+  .port-risk { font-size:9px; font-weight:800; padding:2px 6px; border-radius:999px; white-space:nowrap; text-align:center; }
+  .port-risk.high { color:#fff; background:var(--hx-rose); }
+  .port-risk.med { color:#1a0410; background:var(--hx-gold); }
+  .port-risk.low { color:#04140f; background:var(--hx-mint); }
+  .port-desc { color:#93a1b8; }
+  @media (max-width:760px) { .port-guide-row { grid-template-columns:52px 1fr; } .port-guide-row .port-name, .port-guide-row .port-risk { display:none; } .port-guide-row .port-desc { grid-column:1/-1; } }
+  .modal-port { display:flex; align-items:center; gap:8px; padding:5px 8px; border:1px solid #1e2b3b; border-radius:8px; background:#0e151e; margin-bottom:5px; font-size:10.5px; }
+  .modal-port .port-num { font-family:'JetBrains Mono',monospace; font-weight:700; color:#9fc0ff; min-width:42px; }
+  .modal-port .port-svc { flex:1; color:#cfdaf0; }
+  .modal-port .port-risk { font-size:9px; font-weight:800; padding:2px 6px; border-radius:999px; white-space:nowrap; }
+  body.theme-light .port-guide-row, body.theme-light .modal-port { background:#f8fafc; border-color:#e2e8f0; }
+  body.theme-light .port-name, body.theme-light .modal-port .port-svc { color:#0a0a0a; }
+  body.theme-light .port-desc { color:#475569; }
+
+
+  .soc-actions { display:grid; gap:6px; }
+  .soc-action { padding:8px 10px; border:1px solid #22303f; border-radius:8px; background:#0e151e; font-size:10.5px; line-height:1.45; color:#cfdaf0; }
+  .soc-action.crit { border-color:rgba(255,93,143,.4); background:rgba(255,93,143,.06); color:#ffb3c7; }
+  .soc-action.warn { border-color:rgba(255,196,71,.3); background:rgba(255,196,71,.05); color:#ffd479; }
+  .soc-action.ok { border-color:rgba(20,224,177,.3); background:rgba(20,224,177,.05); color:#8ee9cd; }
+  body.theme-light .soc-action { background:#f8fafc; border-color:#e2e8f0; color:#334155; }
+
+
 </style>
 </head>
 <body>
-<h1>🛡️ netmon — dashboard</h1>
-<p class="muted">Appareils connus : __DEVICES_COUNT__ · Rafraîchissement auto : 30 s</p>
+<div class="app">
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark"><i></i><i></i><i></i></span>netmon</div>
+    <div class="live"><i></i> EN DIRECT</div>
+    <div class="top-actions">
+      <button id="refreshBtn" class="btn" type="button" title="Rafraîchir">↻</button>
+      <button id="scanBtn" class="btn primary" type="button" title="Lancer un scan">📡 Scanner</button>
+      <button id="themeToggle" class="top-actions button" type="button" title="Changer de thème" style="width:38px;height:38px;border-radius:12px;">🌙</button>
+    </div>
+  </header>
 
-<div class="card">
-<h2>📱 Appareils connus</h2>
-<table id="devices">
-  <tr><th>Alias</th><th>Type</th><th>Fabricant</th><th>IP</th><th>Hostname</th>
-      <th>OS</th><th>Dernier aperçu</th></tr>
-</table>
+  <div class="hero" id="hero">
+    <div class="stat" data-stat="devices" tabindex="0" role="button"><span>Appareils connus</span><b id="statDevices">—</b><small>baseline · cliquer</small></div>
+    <div class="stat" data-stat="online" tabindex="0" role="button"><span>En ligne (dernier scan)</span><b id="statOnline">—</b><small>appareils · cliquer</small></div>
+    <div class="stat" data-stat="new" tabindex="0" role="button"><span>Nouveaux (dernier scan)</span><b id="statNew">—</b><small>détectés · cliquer</small></div>
+    <div class="stat" data-stat="scans" tabindex="0" role="button"><span>Scans enregistrés</span><b id="statScans">—</b><small>historique · cliquer</small></div>
+    <div class="stat" data-stat="threat" tabindex="0" role="button"><span>Niveau de menace</span><b id="statThreat">—</b><small>SOC · cliquer</small></div>
+  </div>
+
+
+  <section class="panel" id="socPanel">
+    <div class="panel-head">
+      <div>
+        <p class="eyebrow">SÉCURITÉ</p>
+        <h2>🛡️ Équipe SOC — surveillance d'intrusion</h2>
+      </div>
+      <span class="badge" id="threatBadge">Analyse…</span>
+    </div>
+    <div class="soc-grid">
+      <div class="soc-card">
+        <h3>Équipe de défense</h3>
+        <div class="soc-team">
+          <div class="soc-member"><span>🛰️</span><div><b>Radar</b><small>Scan réseau 24/7</small></div><span class="soc-status ok" id="socRadar">actif</span></div>
+          <div class="soc-member"><span>🔍</span><div><b>IDS</b><small>Ports & nouveaux appareils</small></div><span class="soc-status ok" id="socIds">actif</span></div>
+          <div class="soc-member"><span>🚨</span><div><b>Alertes</b><small>Telegram + Android</small></div><span class="soc-status ok" id="socAlerts">actif</span></div>
+          <div class="soc-member"><span>🧠</span><div><b>Analyse</b><small>Corrélation & historique</small></div><span class="soc-status ok" id="socAnalyse">actif</span></div>
+        </div>
+      </div>
+      <div class="soc-card">
+        <h3>État de sécurité</h3>
+        <div id="socStatus" class="soc-status-list"></div>
+      </div>
+      <div class="soc-card soc-wide">
+        <h3>Événements IDS récents</h3>
+        <div id="socEvents" class="soc-events"></div>
+      </div>
+      <div class="soc-card soc-wide">
+        <h3>📋 Plan d'action</h3>
+        <div id="socActions" class="soc-actions"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <div>
+        <p class="eyebrow">RÉSEAU</p>
+        <h2>📱 Appareils connus</h2>
+      </div>
+      <div class="toolbar">
+        <input id="search" type="search" placeholder="Rechercher (IP, nom, MAC, vendor…)">
+        <select id="typeFilter">
+          <option value="">Tous les types</option>
+        </select>
+        <button id="addDeviceBtn" class="btn primary" type="button">+ Ajouter un appareil</button>
+      </div>
+    </div>
+    <div id="devicesWrap"></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <div>
+        <p class="eyebrow">GUIDE</p>
+        <h2>📖 Ports ouverts — que risquent-ils ?</h2>
+      </div>
+    </div>
+    <p class="muted" style="margin-bottom:8px">Un port ouvert = une porte d'entrée sur l'appareil. Plus il y en a, plus la surface d'attaque est grande. Vérifie régulièrement.</p>
+    <div class="port-guide">
+      <div class="port-guide-row"><span class="port-num">21</span><span class="port-name">FTP</span><span class="port-risk high">⚠️ Élevé</span><span class="port-desc">Transfert de fichiers non chiffré — éviter, remplacer par SFTP/SCP</span></div>
+      <div class="port-guide-row"><span class="port-num">22</span><span class="port-name">SSH</span><span class="port-risk med">🟡 Moyen</span><span class="port-desc">Accès à distance — OK si mot de passe fort + clé, sinon risque</span></div>
+      <div class="port-guide-row"><span class="port-num">23</span><span class="port-name">Telnet</span><span class="port-risk high">⚠️ Élevé</span><span class="port-desc">Accès non chiffré — à désactiver immédiatement</span></div>
+      <div class="port-guide-row"><span class="port-num">80</span><span class="port-name">HTTP</span><span class="port-risk low">🟢 Faible</span><span class="port-desc">Web non chiffré — normal pour une box, éviter pour l'admin</span></div>
+      <div class="port-guide-row"><span class="port-num">443</span><span class="port-name">HTTPS</span><span class="port-risk low">🟢 Faible</span><span class="port-desc">Web chiffré — normal et recommandé</span></div>
+      <div class="port-guide-row"><span class="port-num">445</span><span class="port-name">SMB</span><span class="port-risk high">⚠️ Élevé</span><span class="port-desc">Partage Windows — cible fréquente (WannaCry), à fermer si inutile</span></div>
+      <div class="port-guide-row"><span class="port-num">3306</span><span class="port-name">MySQL</span><span class="port-risk high">⚠️ Élevé</span><span class="port-desc">Base de données exposée — ne devrait pas être sur le réseau</span></div>
+      <div class="port-guide-row"><span class="port-num">3389</span><span class="port-name">RDP</span><span class="port-risk high">⚠️ Élevé</span><span class="port-desc">Bureau à distance Windows — cible #1 des ransomwares</span></div>
+      <div class="port-guide-row"><span class="port-num">5432</span><span class="port-name">PostgreSQL</span><span class="port-risk high">⚠️ Élevé</span><span class="port-desc">Base de données exposée — à fermer</span></div>
+      <div class="port-guide-row"><span class="port-num">5900</span><span class="port-name">VNC</span><span class="port-risk high">⚠️ Élevé</span><span class="port-desc">Contrôle à distance — souvent sans mot de passe</span></div>
+      <div class="port-guide-row"><span class="port-num">8080</span><span class="port-name">HTTP alt.</span><span class="port-risk med">🟡 Moyen</span><span class="port-desc">Interface d'admin de box/routeur — à protéger</span></div>
+      <div class="port-guide-row"><span class="port-num">8443</span><span class="port-name">HTTPS alt.</span><span class="port-risk med">🟡 Moyen</span><span class="port-desc">Interface d'admin chiffrée — normal pour une box</span></div>
+    </div>
+    <p class="muted" style="margin-top:8px">🟢 Faible = normal · 🟡 Moyen = à surveiller · ⚠️ Élevé = à fermer si inutile</p>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <div>
+        <p class="eyebrow">PRÉSENCE</p>
+        <h2>📈 Appareils en ligne par scan</h2>
+      </div>
+    </div>
+    <div class="chart-wrap"><canvas id="chart"></canvas></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <div>
+        <p class="eyebrow">HISTORIQUE</p>
+        <h2>📜 Scans récents</h2>
+      </div>
+      <div class="toolbar">
+        <a class="btn" href="/api/export">📦 CSV</a>
+        <a class="btn" href="/api/export?kind=json">📦 JSON</a>
+      </div>
+    </div>
+    <div id="historyWrap"></div>
+  </section>
+
+  <div class="footer">
+    <span>API : <a href="/api/state">/api/state</a></span>
+    <span>Rafraîchissement auto : 10 s</span>
+  </div>
 </div>
 
-<div class="card">
-<h2>📈 Appareils en ligne par scan</h2>
-<canvas id="chart" width="640" height="180" style="width:100%"></canvas>
+<div id="addDeviceModal" class="modal" hidden>
+  <div class="modal-backdrop" id="addBackdrop"></div>
+  <div class="modal-card">
+    <div class="modal-head">
+      <h3>Ajouter un appareil</h3>
+      <button id="addClose" class="btn" type="button">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-grid">
+        <label>MAC <input id="addMac" type="text" placeholder="AA:BB:CC:DD:EE:FF"></label>
+        <label>IP <input id="addIp" type="text" placeholder="192.168.1.42"></label>
+        <label>Alias <input id="addAlias" type="text" placeholder="TV du salon"></label>
+        <label>Type <input id="addType" type="text" placeholder="TV, NAS, smartphone…"></label>
+        <label>Fabricant <input id="addVendor" type="text" placeholder="Samsung, Apple…"></label>
+        <label>OS <input id="addOs" type="text" placeholder="Linux, Android…"></label>
+        <label class="full">Notes <textarea id="addNotes" rows="2" placeholder="Une note par ligne"></textarea></label>
+      </div>
+      <div style="margin-top:10px;display:flex;gap:8px;align-items:center">
+        <button id="addSave" class="btn primary" type="button">Enregistrer</button>
+        <span id="addStatus" class="muted"></span>
+      </div>
+    </div>
+  </div>
 </div>
 
-<div class="card">
-<h2>📜 Historique des scans</h2>
-<table id="history">
-  <tr><th>Quand</th><th>En ligne</th><th>Nouveaux</th><th>Détails</th></tr>
-</table>
-</div>
+<div id="toast" class="toast"></div>
 
-<p class="muted">API : <a href="/api/state">/api/state</a> ·
-<a href="/api/export">📦 export CSV</a> ·
-<a href="/api/export?kind=json">📦 export JSON</a></p>
+
+<div id="deviceModal" class="modal" hidden>
+  <div class="modal-backdrop" id="modalBackdrop"></div>
+  <div class="modal-card">
+    <div class="modal-head">
+      <h3 id="modalTitle">Appareil</h3>
+      <button id="modalClose" class="btn" type="button">✕</button>
+    </div>
+    <div id="modalBody" class="modal-body"></div>
+  </div>
+</div>
 
 <script>
-const table = (id, rowsHtml) => { document.getElementById(id)
-  .insertAdjacentHTML("beforeend", rowsHtml); };
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;","\\"":"&quot;"}[c]));
+let state = { devices: {}, history: [] };
+let typeFilterValue = "";
 
-fetch("/api/state").then(r => r.json()).then(state => {
-  const devRows = Object.entries(state.devices).map(([mac, d]) =>
-    `<tr><td><strong>${d.alias || "&mdash;"}</strong></td>
-     <td>${d.type || "?"}${d.confidence ? ` <span class="badge">${d.confidence}%</span>` : ""}</td>
-     <td>${d.vendor || "?"}</td>
-     <td><code>${d.ip}</code></td>
-     <td>${d.hostname || ""}</td>
-     <td class="os">${d.os_family || d.os || ""}</td>
-     <td class="muted">${d.last_seen || ""}</td></tr>`
-  ).join("");
-  table("devices", devRows);
+function toast(msg) {
+  const t = $("toast");
+  if (!t) return;
+  t.textContent = msg;
+  t.classList.add("visible");
+  setTimeout(() => t.classList.remove("visible"), 3200);
+}
 
-  // 📈 graphique de présence : nb d'appareils par scan (60 derniers)
-  const pts = state.history.slice(0, 60).reverse();
-  const cvs = document.getElementById("chart");
+function applyTheme(theme) {
+  const light = theme === "light";
+  document.body.classList.toggle("theme-light", light);
+  const btn = $("themeToggle");
+  if (btn) btn.textContent = light ? "☀️" : "🌙";
+  try { localStorage.setItem("netmon-theme", light ? "light" : "dark"); } catch {}
+}
+
+const initialTheme = (() => { try { return localStorage.getItem("netmon-theme"); } catch { return null; } })();
+if (initialTheme) applyTheme(initialTheme);
+$("themeToggle")?.addEventListener("click", () => applyTheme(document.body.classList.contains("theme-light") ? "dark" : "light"));
+
+function matches(d, q, type) {
+  if (type && (d.type || "") !== type) return false;
+  if (!q) return true;
+  const hay = [d.alias, d.type, d.vendor, d.ip, d.hostname, d.os_family, d.os, d.mac].join(" ").toLowerCase();
+  return hay.includes(q.toLowerCase());
+}
+
+function renderDevices() {
+  const wrap = $("devicesWrap");
+  if (!wrap) return;
+  const q = $("search")?.value || "";
+  const type = $("typeFilter")?.value || "";
+  let entries = Object.entries(state.devices || {}).filter(([mac, d]) => matches(d, q, type));
+  // sort
+  const key = window._sortKey || "ip";
+  const dir = window._sortDir || 1;
+  entries.sort((a, b) => {
+    const va = (a[1][key] ?? a[0] ?? "").toString().toLowerCase();
+    const vb = (b[1][key] ?? b[0] ?? "").toString().toLowerCase();
+    if (va < vb) return -1 * dir;
+    if (va > vb) return 1 * dir;
+    return 0;
+  });
+
+  // populate type filter
+  const sel = $("typeFilter");
+  if (sel && sel.options.length <= 1) {
+    const types = [...new Set(Object.values(state.devices || {}).map(d => d.type).filter(Boolean))].sort();
+    types.forEach(ty => { const o = document.createElement("option"); o.value = ty; o.textContent = ty; sel.appendChild(o); });
+  }
+
+  if (!entries.length) { wrap.innerHTML = `<div class="empty">Aucun appareil correspondant.</div>`; return; }
+
+  const riskOf = (d) => {
+    const ports = (d.ports || []).map(p => parseInt(String(p).split("/")[0], 10)).filter(n => !isNaN(n));
+    const high = ports.some(n => [21,23,135,139,445,3306,3389,5432,5900,6379,27017].includes(n));
+    const med = ports.some(n => [22,25,80,110,143,8080,8443].includes(n));
+    if (high) return "high";
+    if (med) return "med";
+    if (ports.length) return "low";
+    return "low";
+  };
+  const riskLabel = (r) => r === "high" ? "⚠️ Risque" : r === "med" ? "🟡 Moyen" : "🟢 OK";
+
+  const header = (key, label) => `<th data-sort="${key}" class="${window._sortKey === key ? "sorted" : ""}">${label}${window._sortKey === key ? (window._sortDir === 1 ? " ▲" : " ▼") : ""}</th>`;
+
+  const rows = entries.map(([mac, d]) => {
+    const ports = d.ports || [];
+    const risk = riskOf(d);
+    return `
+    <tr data-mac="${esc(mac)}">
+      <td><strong>${esc(d.alias || "—")}</strong><div class="muted">${esc(mac)}</div></td>
+      <td>${esc(d.type || "?")}${d.confidence ? ` <span class="badge">${esc(d.confidence)}%</span>` : ""}</td>
+      <td>${esc(d.vendor || "?")}</td>
+      <td><code>${esc(d.ip)}</code></td>
+      <td>${esc(d.hostname || "—")}</td>
+      <td class="os">${esc(d.os_family || d.os || "—")}</td>
+      <td><span class="port-count">${ports.length}</span> <span class="badge risk-${risk}">${riskLabel(risk)}</span></td>
+      <td class="muted">${esc(d.last_seen || "—")}</td>
+      <td class="muted">${esc(d.seen ? d.seen + "×" : "—")}</td>
+    </tr>`;
+  }).join("");
+
+  const cards = entries.map(([mac, d]) => {
+    const ports = d.ports || [];
+    const risk = riskOf(d);
+    return `
+    <div class="device-card" data-mac="${esc(mac)}">
+      <div class="device-card-head">
+        <b>${esc(d.alias || d.hostname || d.ip)}</b>
+        <span class="badge risk-${risk}">${riskLabel(risk)}</span>
+      </div>
+      <div class="muted">${esc(mac)} · ${esc(d.vendor || "?")} · ${esc(d.type || "?")}</div>
+      <div class="device-card-grid">
+        <div><span>IP</span><b>${esc(d.ip)}</b></div>
+        <div><span>Hostname</span><b>${esc(d.hostname || "—")}</b></div>
+        <div><span>OS</span><b class="os">${esc(d.os_family || d.os || "—")}</b></div>
+        <div><span>Dernier aperçu</span><b>${esc(d.last_seen || "—")}</b></div>
+        <div><span>Vu</span><b>${esc(d.seen ? d.seen + "×" : "—")}</b></div>
+        <div><span>Ports</span><b class="port-count">${ports.length}</b></div>
+      </div>
+      ${ports && ports.length ? `<div class="muted" style="margin-top:6px">Ports : <span class="ports">${esc(ports.slice(0,15).join(", "))}</span></div>` : ""}
+    </div>`;
+  }).join("");
+
+  wrap.innerHTML = `
+    <div class="desktop-only">
+      <div class="table-scroll">
+        <table>
+          <thead><tr>
+            ${header("alias", "Appareil")}
+            ${header("type", "Type")}
+            ${header("vendor", "Fabricant")}
+            ${header("ip", "IP")}
+            ${header("hostname", "Hostname")}
+            ${header("os_family", "OS")}
+            ${header("ports", "Ports / Risque")}
+            ${header("last_seen", "Dernier aperçu")}
+            ${header("seen", "Vu")}
+          </tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    </div>
+    <div class="mobile-only">${cards}</div>`;
+
+  // sortable headers
+  wrap.querySelectorAll("th[data-sort]").forEach(th => {
+    th.onclick = () => {
+      const key = th.dataset.sort;
+      if (window._sortKey === key) window._sortDir = (window._sortDir || 1) * -1;
+      else { window._sortKey = key; window._sortDir = 1; }
+      renderDevices();
+    };
+  });
+
+  // clickable rows/cards
+  wrap.querySelectorAll("tr[data-mac], .device-card[data-mac]").forEach(el => {
+    el.style.cursor = "pointer";
+    el.onclick = () => openDevice(el.dataset.mac);
+  });
+}
+
+function renderHistory() {
+  const wrap = $("historyWrap");
+  if (!wrap) return;
+  const hist = state.history || [];
+  if (!hist.length) { wrap.innerHTML = `<div class="empty">Aucun scan enregistré.</div>`; return; }
+  const rows = hist.slice().reverse().map(h => {
+    const news = (h.new || []).map(n => `
+      <div style="margin-bottom:6px;padding:6px 8px;border:1px solid #22303f;border-radius:8px;background:#0e151e">
+        <span class="badge new">${esc(n.ip)}</span> ${esc(n.vendor || "?")}
+        ${n.ports && n.ports.length ? `<div class="ports">${esc(n.ports.slice(0,12).join(", "))}</div>` : ""}
+        ${n.os ? `<div class="os">OS : ${esc(n.os)}</div>` : ""}
+      </div>`).join("") || "<span class='muted'>—</span>";
+    return `<tr><td>${esc(h.ts)}</td><td><b>${esc(h.online)}</b></td><td>${(h.new||[]).length}</td><td class="history-detail">${news}</td></tr>`;
+  }).join("");
+  wrap.innerHTML = `<table><thead><tr><th>Quand</th><th>En ligne</th><th>Nouveaux</th><th>Détails</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function renderChart() {
+  const cvs = $("chart");
+  if (!cvs) return;
   const ctx = cvs.getContext("2d");
-  ctx.fillStyle = "#0d1117";
-  ctx.fillRect(0, 0, cvs.width, cvs.height);
-  ctx.strokeStyle = "#58a6ff";
-  ctx.lineWidth = 2;
+  const pts = (state.history || []).slice(0, 60).reverse();
+  const dpr = window.devicePixelRatio || 1;
+  const w = cvs.clientWidth * dpr, h = cvs.clientHeight * dpr;
+  cvs.width = w; cvs.height = h;
+  const light = document.body.classList.contains("theme-light");
+  const bg = light ? "#ffffff" : "#0b1118";
+  const grid = light ? "#e2e8f0" : "#1e2b3b";
+  const line = light ? "#0f766e" : "#38e1c6";
+  const text = light ? "#475569" : "#8a96a8";
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, w, h);
+  if (!pts.length) {
+    ctx.fillStyle = text; ctx.font = "12px system-ui"; ctx.textAlign = "center";
+    ctx.fillText("Pas encore de données", w/2, h/2);
+    return;
+  }
+  const maxY = Math.max(1, ...pts.map(p => p.online || 0));
+  const pad = 16 * dpr;
+  // grid
+  ctx.strokeStyle = grid; ctx.lineWidth = 1 * dpr;
+  for (let i = 0; i <= 4; i++) {
+    const y = pad + (h - 2*pad) * (1 - i/4);
+    ctx.beginPath(); ctx.moveTo(pad, y); ctx.lineTo(w - pad, y); ctx.stroke();
+  }
+  ctx.strokeStyle = line; ctx.lineWidth = 2 * dpr;
   ctx.beginPath();
-  const maxY = Math.max(1, ...pts.map(h => h.online || 0));
-  pts.forEach((h, i) => {
-    const x = 10 + i * (cvs.width - 20) / Math.max(pts.length - 1, 1);
-    const y = cvs.height - 15 - (h.online || 0) * (cvs.height - 30) / maxY;
+  pts.forEach((p, i) => {
+    const x = pad + i * (w - 2*pad) / Math.max(pts.length - 1, 1);
+    const y = h - pad - (p.online || 0) * (h - 2*pad) / maxY;
     i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
   });
   ctx.stroke();
+  // dots
+  ctx.fillStyle = line;
+  pts.forEach((p, i) => {
+    const x = pad + i * (w - 2*pad) / Math.max(pts.length - 1, 1);
+    const y = h - pad - (p.online || 0) * (h - 2*pad) / maxY;
+    ctx.beginPath(); ctx.arc(x, y, 3*dpr, 0, Math.PI*2); ctx.fill();
+  });
+  ctx.fillStyle = text; ctx.font = `${10*dpr}px system-ui`; ctx.textAlign = "left";
+  ctx.fillText(`max ${maxY} appareils`, pad, 12*dpr);
+}
 
-  const histRows = state.history.map(h => {
-    const news = h.new.map(n =>
-      `<div><span class="badge">${n.ip}</span>
-       ${n.vendor || "?"}
-       <span class="ports">${n.ports.length ? n.ports.join(", ") : ""}</span>
-       ${n.os ? `<div class="os">OS : ${n.os}</div>` : ""}</div>`
-    ).join("") || "<span class='muted'>—</span>";
-    return `<tr><td>${h.ts}</td><td>${h.online}</td><td>${h.new.length}</td>
-            <td>${news}</td></tr>`;
-  }).join("");
-  table("history", histRows);
+function renderStats() {
+  const devices = state.devices || {};
+  const hist = state.history || [];
+  const last = hist[hist.length - 1];
+  $("statDevices").textContent = Object.keys(devices).length;
+  $("statOnline").textContent = last ? last.online : "—";
+  $("statNew").textContent = last ? (last.new || []).length : "—";
+  $("statScans").textContent = hist.length;
+}
+
+function renderAll() {
+  renderStats();
+  renderDevices();
+  renderSOC();
+  renderHistory();
+  renderChart();
+}
+
+
+// --- Ajout manuel d'un appareil ---
+const addModal = $("addDeviceModal");
+const addBackdrop = $("addBackdrop");
+const addClose = $("addClose");
+function closeAdd() { if (addModal) addModal.hidden = true; }
+addBackdrop?.addEventListener("click", closeAdd);
+addClose?.addEventListener("click", closeAdd);
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeAdd(); });
+$("addDeviceBtn")?.addEventListener("click", () => {
+  if (addModal) addModal.hidden = false;
+  ["addMac","addIp","addAlias","addType","addVendor","addOs","addNotes"].forEach(id => { const el=$(id); if (el) el.value=""; });
+  const st=$("addStatus"); if (st) st.textContent="";
 });
+$("addSave")?.addEventListener("click", async () => {
+  const status = $("addStatus");
+  const payload = {
+    mac: $("addMac")?.value.trim(),
+    ip: $("addIp")?.value.trim(),
+    alias: $("addAlias")?.value.trim(),
+    type: $("addType")?.value.trim(),
+    vendor: $("addVendor")?.value.trim(),
+    os_family: $("addOs")?.value.trim(),
+    notes: $("addNotes")?.value.trim(),
+  };
+  if (!payload.mac || !payload.ip) { if (status) status.textContent = "MAC et IP requis."; return; }
+  if (status) status.textContent = "Enregistrement…";
+  try {
+    const res = await fetch("/api/device/add", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(payload) });
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || "échec");
+    if (status) status.textContent = "✅ Appareil ajouté.";
+    closeAdd();
+    loadState();
+  } catch (e) { if (status) status.textContent = "❌ " + (e.message || "erreur"); }
+});
+
+// --- Édition dans le modal détail ---
+const _openDevice = openDevice;
+openDevice = async function(mac) {
+  await _openDevice(mac);
+  const editBtn = $("editDeviceBtn");
+  const editForm = $("editForm");
+  if (editBtn && editForm) {
+    editBtn.onclick = () => { editForm.hidden = !editForm.hidden; };
+  }
+  const saveBtn = $("editSave");
+  if (saveBtn) {
+    saveBtn.onclick = async () => {
+      const status = $("editStatus");
+      const payload = {
+        mac: mac,
+        alias: $("editAlias")?.value.trim() || null,
+        type: $("editType")?.value.trim() || null,
+        vendor: $("editVendor")?.value.trim() || null,
+        os_family: $("editOs")?.value.trim() || null,
+        hostname: $("editHost")?.value.trim() || null,
+        notes: $("editNotes")?.value.trim() || null,
+      };
+      if (status) status.textContent = "Enregistrement…";
+      try {
+        const res = await fetch("/api/device/update", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(payload) });
+        const data = await res.json();
+        if (!res.ok || !data.ok) throw new Error(data.error || "échec");
+        if (status) status.textContent = "✅ Mis à jour.";
+        loadState();
+      } catch (e) { if (status) status.textContent = "❌ " + (e.message || "erreur"); }
+    };
+  }
+};
+
+
+function openStat(kind) {
+  const last = (state.history || []).slice(-1)[0];
+  let title = "Détail";
+  let body = "";
+  if (kind === "devices") {
+    title = "Appareils connus";
+    const devs = Object.entries(state.devices || {});
+    body = devs.length
+      ? devs.map(([mac, d]) => `<div class="kv"><span>${esc(d.ip || mac)}</span><b>${esc(d.alias || d.hostname || d.type || "—")}</b></div>`).join("")
+      : `<div class="empty">Aucun appareil connu.</div>`;
+  } else if (kind === "online") {
+    title = "Appareils en ligne (dernier scan)";
+    const ips = last?.online_ips || [];
+    body = ips.length
+      ? ips.map(ip => `<div class="kv"><span>${esc(ip)}</span><b>en ligne</b></div>`).join("")
+      : `<div class="empty">Aucun appareil en ligne au dernier scan.</div>`;
+  } else if (kind === "new") {
+    title = "Nouveaux appareils (dernier scan)";
+    const news = last?.new || [];
+    body = news.length
+      ? news.map(n => `<div class="kv"><span>${esc(n.ip)}</span><b>${esc(n.vendor || "?")} ${n.os ? "· " + esc(n.os) : ""}</b></div>`).join("")
+      : `<div class="empty">Aucun nouvel appareil au dernier scan. ✅</div>`;
+  } else if (kind === "scans") {
+    title = "Historique des scans";
+    const hist = state.history || [];
+    body = hist.length
+      ? hist.slice().reverse().slice(0, 15).map(h => `<div class="kv"><span>${esc(h.ts)}</span><b>${h.online} en ligne · ${(h.new||[]).length} nouveau(x)</b></div>`).join("")
+      : `<div class="empty">Aucun scan enregistré.</div>`;
+  } else if (kind === "threat") {
+    title = "Niveau de menace — SOC";
+    const events = (state.history || []).slice(-10).flatMap(h => h.ids || []);
+    body = events.length
+      ? events.slice(-12).reverse().map(e => `<div class="kv"><span>${e.level === "CRIT" ? "🔴" : "🟠"} ${esc(e.level)}</span><b>${esc(e.msg)}</b></div>`).join("")
+      : `<div class="empty">Aucun événement IDS — réseau calme. ✅</div>`;
+  }
+  $("modalTitle").textContent = title;
+  $("modalBody").innerHTML = body || `<div class="empty">—</div>`;
+  $("deviceModal").hidden = false;
+}
+
+document.querySelectorAll(".stat[data-stat]").forEach(el => {
+  el.addEventListener("click", () => openStat(el.dataset.stat));
+  el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openStat(el.dataset.stat); } });
+});
+
+async function loadState() {
+  try {
+    const [stateRes, healthRes] = await Promise.all([
+      fetch("/api/state", { cache: "no-store" }),
+      fetch("/api/health", { cache: "no-store" }),
+    ]);
+    const data = await stateRes.json();
+    state = data || { devices: {}, history: [] };
+    if (healthRes.ok) window._health = await healthRes.json();
+    renderAll();
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+$("search")?.addEventListener("input", renderDevices);
+$("typeFilter")?.addEventListener("change", renderDevices);
+$("refreshBtn")?.addEventListener("click", loadState);
+
+$("scanBtn")?.addEventListener("click", async () => {
+  $("scanBtn").disabled = true;
+  $("scanBtn").textContent = "⏳ Scan…";
+  toast("Scan lancé en arrière-plan…");
+  try {
+    await fetch("/api/scan", { method: "POST" });
+    setTimeout(() => { loadState(); $("scanBtn").disabled = false; $("scanBtn").textContent = "📡 Scanner"; }, 4000);
+  } catch {
+    $("scanBtn").disabled = false;
+    $("scanBtn").textContent = "📡 Scanner";
+    toast("Échec du scan");
+  }
+});
+
+
+function renderSOC() {
+  const health = window._health || {};
+  const threat = $("statThreat");
+  const badge = $("threatBadge");
+  const status = $("socStatus");
+  const events = $("socEvents");
+  // threat level based on recent ids events
+  const hist = state.history || [];
+  const recentEvents = hist.slice(-10).flatMap(h => (h.ids || []));
+  const crit = recentEvents.filter(e => e.level === "CRIT").length;
+  const warn = recentEvents.filter(e => e.level !== "CRIT").length;
+  let level = "FAIBLE";
+  let cls = "ok";
+  if (crit > 0) { level = "CRITIQUE"; cls = "warn"; }
+  else if (warn > 0) { level = "ATTENTION"; cls = "warn"; }
+  else { level = "FAIBLE"; cls = "ok"; }
+  if (threat) threat.textContent = level;
+  if (badge) { badge.textContent = level; badge.className = "badge " + (cls === "ok" ? "new" : "os"); }
+  // status rows
+  if (status) {
+    const last = hist[hist.length-1];
+    status.innerHTML = `
+      <div class="soc-status-row"><span>Dernier scan</span><b>${esc(last ? last.ts : "—")}</b></div>
+      <div class="soc-status-row"><span>Appareils en ligne</span><b>${last ? last.online : "—"}</b></div>
+      <div class="soc-status-row"><span>Nouveaux (dernier scan)</span><b class="${last && (last.new||[]).length ? "neg" : "pos"}">${last ? (last.new||[]).length : "—"}</b></div>
+      <div class="soc-status-row"><span>Événements IDS (10 scans)</span><b class="${recentEvents.length ? "neg" : "pos"}">${recentEvents.length}</b></div>
+      <div class="soc-status-row"><span>Appareils connus</span><b>${Object.keys(state.devices||{}).length}</b></div>
+      <div class="soc-status-row"><span>Scan auto</span><b class="pos">actif (5 min)</b></div>`;
+  }
+  // events + guidance
+  if (events) {
+    if (!recentEvents.length) {
+      events.innerHTML = `<div class="empty">Aucun événement IDS — réseau calme. ✅</div>`;
+    } else {
+      events.innerHTML = recentEvents.slice(-12).reverse().map(e => {
+        const msg = String(e.msg || "");
+        let advice = "Surveiller l'évolution.";
+        if (/nouveau/i.test(msg)) advice = "Vérifier l'appareil (IP, vendor, ports). Si inconnu → bloquer sur la box.";
+        else if (/port/i.test(msg)) advice = "Fermer le port inutile ou isoler l'appareil.";
+        else if (/gateway|passerelle/i.test(msg)) advice = "Vérifier la box (firmware, mot de passe admin, DNS).";
+        else if (/absent|vanished/i.test(msg)) advice = "Vérifier si l'appareil est simplement éteint.";
+        return `<div class="soc-event ${e.level === "CRIT" ? "crit" : "warn"}">
+          <div class="soc-event-title">${e.level === "CRIT" ? "🔴" : "🟠"} ${esc(e.level)} — ${esc(msg)}</div>
+          <div class="muted">${esc(e.ts || "")}</div>
+          <div class="muted" style="margin-top:4px">→ ${esc(advice)}</div>
+        </div>`;
+      }).join("");
+    }
+  }
+
+  // plan d'action
+  const actions = $("socActions");
+  if (actions) {
+    const acts = [];
+    if (crit > 0) acts.push({ cls: "crit", text: "🔴 CRITIQUE : isole immédiatement l'appareil suspect (débranche / bloque le MAC sur la box), change le mot de passe Wi-Fi et de la box." });
+    if (warn > 0) acts.push({ cls: "warn", text: "🟠 ATTENTION : vérifie les nouveaux appareils et les ports ouverts. Renomme les appareils connus pour les reconnaître." });
+    const last = (state.history || []).slice(-1)[0];
+    if (last && (last.new || []).length) acts.push({ cls: "warn", text: "🟠 " + (last.new || []).length + " nouvel appareil détecté au dernier scan — confirme qu'il est légitime." });
+    if (!acts.length) acts.push({ cls: "ok", text: "✅ Aucune menace détectée. Continue le monitoring automatique (scan toutes les 5 min)." });
+    acts.push({ cls: "", text: "🔧 Bonnes pratiques : garde le firmware de la box à jour, utilise un mot de passe Wi-Fi fort (WPA3), désactive le WPS, vérifie régulièrement les appareils connus." });
+    actions.innerHTML = acts.map(a => `<div class="soc-action ${a.cls}">${esc(a.text)}</div>`).join("");
+  }
+}
+
+// modal
+const modal = $("deviceModal");
+const modalBackdrop = $("modalBackdrop");
+const modalClose = $("modalClose");
+function closeModal() { if (modal) modal.hidden = true; }
+modalBackdrop?.addEventListener("click", closeModal);
+modalClose?.addEventListener("click", closeModal);
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
+
+
+const PORT_GUIDE = {
+  21: { name: "FTP", risk: "high", desc: "Transfert non chiffré — à éviter" },
+  22: { name: "SSH", risk: "med", desc: "Accès distant — OK si bien protégé" },
+  23: { name: "Telnet", risk: "high", desc: "Non chiffré — à désactiver" },
+  25: { name: "SMTP", risk: "med", desc: "Email sortant" },
+  53: { name: "DNS", risk: "low", desc: "Résolution de noms" },
+  80: { name: "HTTP", risk: "low", desc: "Web non chiffré" },
+  110: { name: "POP3", risk: "med", desc: "Email" },
+  135: { name: "RPC", risk: "high", desc: "Windows — cible fréquente" },
+  139: { name: "NetBIOS", risk: "high", desc: "Partage Windows" },
+  143: { name: "IMAP", risk: "med", desc: "Email" },
+  443: { name: "HTTPS", risk: "low", desc: "Web chiffré" },
+  445: { name: "SMB", risk: "high", desc: "Partage Windows — cible WannaCry" },
+  993: { name: "IMAPS", risk: "low", desc: "Email chiffré" },
+  995: { name: "POP3S", risk: "low", desc: "Email chiffré" },
+  1433: { name: "MSSQL", risk: "high", desc: "Base de données exposée" },
+  3306: { name: "MySQL", risk: "high", desc: "Base de données exposée" },
+  3389: { name: "RDP", risk: "high", desc: "Bureau à distance — cible ransomware" },
+  5432: { name: "PostgreSQL", risk: "high", desc: "Base de données exposée" },
+  5900: { name: "VNC", risk: "high", desc: "Contrôle à distance" },
+  6379: { name: "Redis", risk: "high", desc: "Cache exposé" },
+  8080: { name: "HTTP alt", risk: "med", desc: "Interface d'admin" },
+  8443: { name: "HTTPS alt", risk: "med", desc: "Interface d'admin chiffrée" },
+  27017: { name: "MongoDB", risk: "high", desc: "Base de données exposée" },
+};
+function portInfo(str) {
+  const m = String(str || "").match(/^(\\d+)/);
+  const num = m ? parseInt(m[1], 10) : null;
+  const g = num != null ? PORT_GUIDE[num] : null;
+  const risk = g ? g.risk : "low";
+  const name = g ? g.name : (String(str).split(/\\s+/)[1] || "");
+  const desc = g ? g.desc : "";
+  return { num, name, risk, desc };
+}
+function renderPorts(ports) {
+  if (!ports || !ports.length) return `<div class="muted">Aucun port ouvert détecté.</div>`;
+  return ports.map(p => {
+    const info = portInfo(p);
+    const riskCls = info.risk === "high" ? "high" : info.risk === "med" ? "med" : "low";
+    const riskLabel = info.risk === "high" ? "⚠️ Élevé" : info.risk === "med" ? "🟡 Moyen" : "🟢 Faible";
+    return `<div class="modal-port">
+      <span class="port-num">${esc(p)}</span>
+      <span class="port-svc">${esc(info.name)}${info.desc ? " — " + esc(info.desc) : ""}</span>
+      <span class="port-risk ${riskCls}">${riskLabel}</span>
+    </div>`;
+  }).join("");
+}
+
+async function openDevice(mac) {
+  try {
+    const res = await fetch("/api/device?mac=" + encodeURIComponent(mac), { cache: "no-store" });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || "introuvable");
+    const d = data.device || {};
+    $("modalTitle").textContent = d.alias || d.hostname || d.ip || mac;
+    const kv = (k, v) => `<div class="kv"><span>${esc(k)}</span><b>${esc(v ?? "—")}</b></div>`;
+    const ports = (data.ports && data.ports.ports) ? data.ports.ports : (d.ports || []);
+    $("modalBody").innerHTML = `
+      ${kv("MAC", data.mac)}
+      ${kv("IP", d.ip)}
+      ${kv("Fabricant", d.vendor)}
+      ${kv("Hostname", d.hostname)}
+      ${kv("Type", d.type ? d.type + " (" + (d.confidence || "?") + "%)" : null)}
+      ${kv("OS", d.os_family || d.os)}
+      ${kv("TTL", d.ttl)}
+      ${kv("Bannière HTTP", d.banner)}
+      ${kv("Premier contact", d.first_seen)}
+      ${kv("Dernier aperçu", d.last_seen)}
+      ${kv("Vu", d.seen ? d.seen + " fois" : null)}
+      ${ports && ports.length ? `<div style="margin-top:8px"><div class="muted" style="margin-bottom:4px">Ports ouverts (${ports.length}) :</div>${renderPorts(ports.slice(0,25))}</div>` : `<div class="muted" style="margin-top:8px">Aucun port ouvert détecté.</div>`}
+      ${d.notes && d.notes.length ? `<ul class="notes">${d.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}
+      <div style="margin-top:10px">
+        <button id="editDeviceBtn" class="btn" type="button">✏️ Éditer cet appareil</button>
+      </div>
+      <div id="editForm" hidden style="margin-top:10px">
+        <div class="form-grid">
+          <label>Alias <input id="editAlias" type="text" value="${esc(d.alias || "")}"></label>
+          <label>Type <input id="editType" type="text" value="${esc(d.type || "")}"></label>
+          <label>Fabricant <input id="editVendor" type="text" value="${esc(d.vendor || "")}"></label>
+          <label>OS <input id="editOs" type="text" value="${esc(d.os_family || d.os || "")}"></label>
+          <label>Hostname <input id="editHost" type="text" value="${esc(d.hostname || "")}"></label>
+          <label>Notes <textarea id="editNotes" rows="2">${esc((d.notes || []).join("\\n"))}</textarea></label>
+        </div>
+        <div style="margin-top:8px;display:flex;gap:8px;align-items:center">
+          <button id="editSave" class="btn primary" type="button">Enregistrer</button>
+          <span id="editStatus" class="muted"></span>
+        </div>
+      </div>
+    `;
+    modal.hidden = false;
+  } catch (e) {
+    toast("Détail indisponible");
+  }
+}
+
+// make device rows clickable
+function bindDeviceClicks() {
+  document.querySelectorAll("#devicesWrap tr[data-mac]").forEach(tr => {
+    tr.classList.add("device-row");
+    tr.onclick = () => openDevice(tr.dataset.mac);
+  });
+  document.querySelectorAll("#devicesWrap .device-card").forEach(card => {
+    card.style.cursor = "pointer";
+    card.onclick = () => openDevice(card.dataset.mac);
+  });
+}
+
+// wrap renderDevices to bind clicks + render SOC
+const _renderDevices = renderDevices;
+renderDevices = function() {
+  _renderDevices();
+  bindDeviceClicks();
+  renderSOC();
+};
+
+// add mac data attributes: patch renderDevices output by editing? Instead modify renderDevices strings:
+// We'll monkeypatch by replacing the generated HTML? Easier: edit renderDevices template via string replace below.
+
+loadState();
+setInterval(loadState, 10000);
+window.addEventListener("resize", renderChart);
 </script>
 </body>
-</html>"""
-
+</html>
+"""
 
 class WebHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -1220,6 +2395,45 @@ class WebHandler(BaseHTTPRequestHandler):
             }
             state = {"devices": devices, "history": load_history()}
             body = json.dumps(state, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/api/health":
+            hist = load_history(1)
+            last = hist[-1] if hist else {}
+            body = json.dumps({
+                "ok": True,
+                "devices": len(load_baseline()),
+                "last_scan": last.get("ts"),
+                "online": last.get("online"),
+                "new_last": len(last.get("new", [])),
+                "ids_events": len([e for h in load_history(10) for e in h.get("ids", [])]),
+            }, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path.startswith("/api/device"):
+            from urllib.parse import parse_qs, urlparse
+            qs = parse_qs(urlparse(self.path).query)
+            mac = (qs.get("mac") or [""])[0].upper()
+            devices = load_baseline()
+            rec = devices.get(mac)
+            if not rec:
+                # try by ip
+                for m, r in devices.items():
+                    if r.get("ip") == mac:
+                        mac, rec = m, r
+                        break
+            if not rec:
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": False, "error": "Appareil inconnu"}).encode("utf-8"))
+                return
+            ports = load_ports_base().get(mac, {})
+            body = json.dumps({"ok": True, "mac": mac, "device": rec, "ports": ports}, ensure_ascii=False).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()
@@ -1254,6 +2468,109 @@ class WebHandler(BaseHTTPRequestHandler):
         else:
             self.send_response(404)
             self.end_headers()
+
+    def do_POST(self):
+        if self.path == "/api/scan":
+            try:
+                config = load_config()
+                baseline = load_baseline()
+            except Exception as exc:
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                return
+            def worker():
+                try:
+                    run_scan(config, baseline)
+                except Exception as exc:
+                    print(f"[!] scan error: {exc}", file=sys.stderr)
+            threading.Thread(target=worker, daemon=True).start()
+            self.send_response(202)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(json.dumps({"ok": True, "message": "Scan lancé en arrière-plan."}).encode("utf-8"))
+            return
+        if self.path == "/api/device/update":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                data = json.loads(self.rfile.read(length).decode("utf-8"))
+                mac = str(data.get("mac") or "").strip().upper()
+                devices = load_baseline()
+                if mac not in devices:
+                    # try by ip
+                    for m, r in devices.items():
+                        if r.get("ip") == str(data.get("ip") or "").strip():
+                            mac = m
+                            break
+                if mac not in devices:
+                    raise ValueError("Appareil introuvable")
+                rec = devices[mac]
+                for key in ("alias", "type", "vendor", "os_family", "hostname", "notes"):
+                    if key in data:
+                        val = data.get(key)
+                        if key == "notes" and isinstance(val, str):
+                            val = [v.strip() for v in val.split("\n") if v.strip()]
+                        rec[key] = val
+                if "ip" in data and data.get("ip"):
+                    rec["ip"] = str(data["ip"]).strip()
+                save_baseline(devices)
+                # alias file
+                if data.get("alias"):
+                    aliases = load_aliases()
+                    aliases[mac] = str(data["alias"]).strip()
+                    save_aliases(aliases)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": True, "mac": mac}).encode("utf-8"))
+            except Exception as exc:
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+            return
+        if self.path == "/api/device/add":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                data = json.loads(self.rfile.read(length).decode("utf-8"))
+                mac = str(data.get("mac") or "").strip().upper()
+                ip = str(data.get("ip") or "").strip()
+                if not mac or not ip:
+                    raise ValueError("MAC et IP requis")
+                devices = load_baseline()
+                now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                rec = {
+                    "ip": ip,
+                    "vendor": str(data.get("vendor") or "").strip(),
+                    "hostname": str(data.get("hostname") or "").strip(),
+                    "os_family": str(data.get("os_family") or "").strip(),
+                    "type": str(data.get("type") or "À identifier").strip(),
+                    "confidence": int(data.get("confidence") or 50),
+                    "notes": [v.strip() for v in str(data.get("notes") or "").split("\n") if v.strip()],
+                    "ports": [],
+                    "first_seen": now_ts,
+                    "last_seen": now_ts,
+                    "seen": 1,
+                }
+                devices[mac] = rec
+                save_baseline(devices)
+                if data.get("alias"):
+                    aliases = load_aliases()
+                    aliases[mac] = str(data["alias"]).strip()
+                    save_aliases(aliases)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": True, "mac": mac}).encode("utf-8"))
+            except Exception as exc:
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+            return
+        self.send_response(404)
+        self.end_headers()
 
     def log_message(self, fmt, *args):  # on silencie les logs HTTP
         pass
@@ -1316,6 +2633,15 @@ def main():
         current = scan_network(config["network"])
         save_baseline(current)
         print(f"[*] Baseline enregistrée : {len(current)} appareil(s) connus.")
+        for mac, info in current.items():
+            print(f"    - {mac} @ {info['ip']} ({info['vendor'] or '?'})")
+        if not args.daemon and not args.web:
+            return
+
+    if args.scan:
+        baseline = load_baseline()
+        current = run_scan(config, baseline)
+        print(f"[*] Scan terminé : {len(current)} appareil(s) en ligne.")
         for mac, info in current.items():
             print(f"    - {mac} @ {info['ip']} ({info['vendor'] or '?'})")
         if not args.daemon and not args.web:

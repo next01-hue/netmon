@@ -11,6 +11,8 @@ tx Wi-Fi, box piratée...). Idéal pour surveiller son réseau domestique.
 - ✅ Baseline persistante dans `devices.json`
 - ✅ Mode daemon : scan automatique toutes les X secondes
 - ✅ (v4) Dossier enrichi par appareil + graphique de présence + export CSV/JSON
+- ✅ (v5) **Bouclier SOC** : détection des petites anomalies (IP/MAC changées, ports qui ferment, DNS détourné), digest quotidien, multi-réseaux (WiFi + LTE)
+- ✅ (v5) **Bouclier SOC** : détection des petites anomalies, digest quotidien, multi-réseaux (WiFi + LTE)
 
 ---
 
@@ -83,6 +85,11 @@ Au-delà des **nouveaux appareils**, netmon surveille les comportements anormaux
 | Nouveau **port ouvert** sur un appareil connu | 🟠 **WARN — nouveau port** | logiciel hébergé suspect installé |
 | **Port suspect** ouvert (telnet 23, SMB 445, RDP 3389, ADB 5555…) | 🔴 **CRIT — port suspect** | service dangereux exposé |
 | MAC de la **passerelle a changé** | 🔴 **CRIT — ARP-spoofing possible ?** | un pirate se fait passer pour ta box (MITM) |
+| **IP de la passerelle changée** | 🔴 **CRIT — routeur changé ?** | nouvelle IP de la box = prise de contrôle possible |
+| **DNS modifié** | 🔴 **CRIT — DNS détourné ?** | résolveur qui change (jailbreak, rogue DNS, téléphone piraté) |
+| **IP d'un appareil connu changée** | 🟠 **WARN — IP réassignée** | l'appareil a changé de sous-réseau / DHCP suspect |
+| **MAC d'un appareil connu changée** | 🟠 **WARN — MAC modifiée** | randomisation / usurpation d'identité |
+| **Port qui **ferme** sur un connu** | 🟠 **WARN — port fermé** | service arrêté / tentative de dégradation |
 
 - Les alertes sont aussi dans `history.jsonl` (champ `ids`) et consultables via `/events`.
 - La baseline des ports viv dans `ports.json` (diff automatique à chaque pulse).
@@ -123,6 +130,7 @@ Le tout configurable dans `config.json` :
 | `/info <ip>` | dossier complet d'un appareil : fabricant, hostname, type (confiance), OS, ports, bannière HTTP, 1er/dernier contact |
 | `/export` | reçois `devices` en **CSV** ; `/export json` pour le dossier complet en JSON |
 | `/events` | dernières alertes IDS |
+| `/digest` | **digest quotidien** SOC : résumé scans + alertes critiques |
 
 | Commande | Effet |
 |---|---|
