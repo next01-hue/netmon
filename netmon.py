@@ -31,6 +31,7 @@ Utilisation :
 
 import argparse
 import csv
+import hmac
 import html
 import ipaddress
 import json
@@ -66,8 +67,63 @@ SCAN_CYCLE = 0  # compteur de cycles pour l'IDS
 LAST_ALERTS = {}  # clé d'alerte → ts (epoch) pour le cooldown anti-doublon
 LAST_DIGEST = {"day": ""}  # date du dernier digest envoyé (YYYY-MM-DD)
 ALERT_COOLDOWN = 3600  # secondes entre deux répétitions de la même alerte
+VERSION = "5.3"
+MAX_HISTORY = 500  # lignes max conservées dans history.jsonl
 
 # ---------------------------------------------------------------- config
+
+DEFAULT_CONFIG = {
+    "network": "192.168.1.0/24",
+    "interval_sec": 300,
+    "notify_vanished": False,
+    "os_detection": False,
+    "enrich": {"enabled": True, "reverse_dns": True, "ping_ttl": True,
+               "compare_gateway": True},
+    "networks": [],
+    "ids": {"enabled": True, "watch_known": True, "rescan_every": 2,
+            "gateway_watch": True, "dns_watch": True,
+            "suspicious_ports": [21, 23, 445, 3389, 5555, 5060],
+            "timeout_sec": 120,
+            "known_scan_args": ["-sT", "--top-ports", "100"]},
+    "soc": {"enabled": True, "digest_hour": 8},
+    "port_scan": {"enabled": True, "args": ["-sV", "--top-ports", "100"],
+                  "timeout_sec": 120},
+    "web": {"port": 8080, "bind": "0.0.0.0", "token": ""},
+    "telegram": {"bot_token": "", "chat_id": ""},
+}
+
+
+def atomic_write_text(path, text):
+    """Écriture atomique : fichier temporaire puis rename (anti-corruption)."""
+    path = Path(path)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+    except Exception as exc:
+        print(f"[!] Écriture impossible {path} : {exc}")
+
+
+def _load_json(path, default):
+    """Lit un JSON ; renvoie `default` si absent ou corrompu."""
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return default
+    except Exception as exc:
+        print(f"[!] Fichier illisible {path} : {exc} (valeur par défaut)")
+        return default
+
+
+def _merge_defaults(cfg, defaults):
+    """Fusionne la config utilisateur avec les valeurs par défaut (récursif)."""
+    out = dict(defaults)
+    for key, value in cfg.items():
+        if isinstance(value, dict) and isinstance(defaults.get(key), dict):
+            out[key] = {**defaults[key], **value}
+        else:
+            out[key] = value
+    return out
 
 
 def load_config():
@@ -77,31 +133,31 @@ def load_config():
             "    Copie le modèle :  cp config.example.json config.json\n"
             "    puis renseigne ta clé Telegram et ton réseau."
         )
-    return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+    try:
+        raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        sys.exit(f"[!] config.json invalide : {exc}")
+    return _merge_defaults(raw, DEFAULT_CONFIG)
 
 
 def load_baseline():
-    if BASELINE_FILE.exists():
-        return json.loads(BASELINE_FILE.read_text(encoding="utf-8"))
-    return {}
+    return _load_json(BASELINE_FILE, {})
 
 
 def save_baseline(devices):
-    BASELINE_FILE.write_text(
-        json.dumps(devices, indent=2, ensure_ascii=False), encoding="utf-8"
+    atomic_write_text(
+        BASELINE_FILE, json.dumps(devices, indent=2, ensure_ascii=False)
     )
 
 
 def load_aliases():
     """Alias lisibles des appareils : {mac: "TV du salon", ...}."""
-    if ALIAS_FILE.exists():
-        return json.loads(ALIAS_FILE.read_text(encoding="utf-8"))
-    return {}
+    return _load_json(ALIAS_FILE, {})
 
 
 def save_aliases(aliases):
-    ALIAS_FILE.write_text(
-        json.dumps(aliases, indent=2, ensure_ascii=False), encoding="utf-8"
+    atomic_write_text(
+        ALIAS_FILE, json.dumps(aliases, indent=2, ensure_ascii=False)
     )
 
 
@@ -110,10 +166,20 @@ def alias_of(mac):
 
 
 def append_history(entry):
-    """Ajoute une ligne à history.jsonl dans l'ordre...";
-    une ligne = un scan."""
+    """Ajoute une ligne à history.jsonl ; garde les MAX_HISTORY dernières."""
     with HISTORY_FILE.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    # historique borné : on ne garde que les MAX_HISTORY dernières lignes
+    try:
+        if HISTORY_FILE.stat().st_size > 500_000:
+            lines = HISTORY_FILE.read_text(encoding="utf-8").splitlines()
+            if len(lines) > MAX_HISTORY:
+                atomic_write_text(
+                    HISTORY_FILE,
+                    "\n".join(lines[-MAX_HISTORY:]) + "\n",
+                )
+    except Exception:
+        pass
 
 
 def load_history(limit=200):
@@ -208,10 +274,7 @@ def scan_network(network):
     """Scan passif (ping sweep) du réseau avec nmap."""
     nmap = shutil.which("nmap")
     if not nmap:
-        sys.exit(
-            "[!] nmap est introuvable.\n"
-            "    Sur Termux :  pkg install nmap"
-        )
+        raise RuntimeError("nmap est introuvable — sur Termux : pkg install nmap")
     # -sn : ping sweep seulement (pas de scan de ports) → rapide et discret
     result = subprocess.run(
         [nmap, "-sn", network],
@@ -283,14 +346,12 @@ def build_scan_args(config):
 
 def load_ports_base():
     """Baseline des ports ouverts par appareil : {mac: {"ts":..., "ports":[...]}}."""
-    if PORTS_FILE.exists():
-        return json.loads(PORTS_FILE.read_text(encoding="utf-8"))
-    return {}
+    return _load_json(PORTS_FILE, {})
 
 
 def save_ports_base(ports_base):
-    PORTS_FILE.write_text(
-        json.dumps(ports_base, indent=2, ensure_ascii=False), encoding="utf-8"
+    atomic_write_text(
+        PORTS_FILE, json.dumps(ports_base, indent=2, ensure_ascii=False)
     )
 
 
@@ -376,7 +437,7 @@ def ids_gateway_guard(config, ids_events):
                         f"(changement de routeur ?)"),
             })
     state.update(ip=ip, mac=mac)
-    GWSTATE_FILE.write_text(json.dumps(state, indent=2))
+    atomic_write_text(GWSTATE_FILE, json.dumps(state, indent=2))
 
 
 def ids_check_ports(config, ip, mac, entries, prior_ports, ids_events, warn_new=True):
@@ -477,7 +538,7 @@ def ids_check_dns(config, ids_events):
                         f"(détournement / rogue DNS possible ?)"),
             })
     state["servers"] = servers
-    DNSSTATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    atomic_write_text(DNSSTATE_FILE, json.dumps(state, indent=2))
 
 
 def ids_check_known_changes(config, current, baseline, ids_events):
@@ -1505,6 +1566,8 @@ PAGE = """<!doctype html>
   .btn:active { transform:translateY(0) scale(.97); }
   .btn.primary { color:#09211b; background:var(--teal); border-color:transparent; }
   .btn.primary:hover { filter:brightness(1.07); }
+  .btn.danger { color:#ffb4b4; border-color:rgba(255,90,90,.35); }
+  .btn.danger:hover { color:#ffdada; border-color:rgba(255,90,90,.75); box-shadow:0 10px 24px -14px rgba(255,90,90,.8); }
   table { width:100%; border-collapse: collapse; font-size:11px; }
   th, td { text-align:left; padding:.5rem .55rem; border-bottom:1px solid var(--soft); vertical-align:top; }
   th { color:#687381; font-size:8.5px; text-transform:uppercase; letter-spacing:.9px; font-weight:700; }
@@ -1789,7 +1852,7 @@ PAGE = """<!doctype html>
   </section>
 
   <div class="footer">
-    <span>API : <a href="/api/state">/api/state</a></span>
+    <span>netmon v__VERSION__ · API : <a href="/api/state">/api/state</a></span>
     <span>Rafraîchissement auto : 10 s</span>
   </div>
 </div>
@@ -2369,8 +2432,9 @@ async function openDevice(mac) {
       ${kv("Vu", d.seen ? d.seen + " fois" : null)}
       ${ports && ports.length ? `<div style="margin-top:8px"><div class="muted" style="margin-bottom:4px">Ports ouverts (${ports.length}) :</div>${renderPorts(ports.slice(0,25))}</div>` : `<div class="muted" style="margin-top:8px">Aucun port ouvert détecté.</div>`}
       ${d.notes && d.notes.length ? `<ul class="notes">${d.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}
-      <div style="margin-top:10px">
+      <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
         <button id="editDeviceBtn" class="btn" type="button">✏️ Éditer cet appareil</button>
+        <button id="deleteDeviceBtn" class="btn danger" type="button">🗑️ Supprimer de la base</button>
       </div>
       <div id="editForm" hidden style="margin-top:10px">
         <div class="form-grid">
@@ -2387,6 +2451,17 @@ async function openDevice(mac) {
         </div>
       </div>
     `;
+    $("deleteDeviceBtn").onclick = async () => {
+      if (!confirm("Supprimer " + (d.alias || d.ip || mac) + " de la base ?")) return;
+      try {
+        const r = await fetch("/api/device/delete", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({ mac: data.mac, ip: d.ip }) });
+        const j = await r.json();
+        if (!j.ok) throw new Error(j.error || "échec");
+        toast("Appareil supprimé");
+        modal.hidden = true;
+        loadState();
+      } catch (e) { toast("Suppression impossible : " + e.message); }
+    };
     modal.hidden = false;
   } catch (e) {
     toast("Détail indisponible");
@@ -2425,8 +2500,39 @@ window.addEventListener("resize", renderChart);
 """
 
 class WebHandler(BaseHTTPRequestHandler):
+    def _token_ok(self):
+        """Vérifie le token du dashboard si `web.token` est configuré."""
+        try:
+            token = (load_config().get("web", {}).get("token") or "").strip()
+        except Exception:
+            token = ""
+        if not token:
+            return True
+        from urllib.parse import parse_qs, urlparse
+        qs = parse_qs(urlparse(self.path).query)
+        given = (qs.get("token") or [""])[0] or self.headers.get("X-Auth-Token", "")
+        if not given:
+            # cookie posé après une première visite avec ?token=...
+            for part in (self.headers.get("Cookie", "") or "").split(";"):
+                name, _, value = part.strip().partition("=")
+                if name == "netmon_token":
+                    given = value
+                    break
+        return bool(given) and hmac.compare_digest(given, token)
+
+    def _unauthorized(self):
+        body = json.dumps({"ok": False, "error": "token requis"}).encode("utf-8")
+        self.send_response(401)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
-        if self.path == "/manifest.webmanifest":
+        if not self._token_ok():
+            self._unauthorized()
+            return
+        path = self.path.split("?")[0]
+        if path == "/manifest.webmanifest":
             icon = (
                 "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' "
                 "viewBox='0 0 64 64'%3E%3Crect x='3' y='3' width='58' height='58' "
@@ -2451,7 +2557,7 @@ class WebHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/manifest+json; charset=utf-8")
             self.end_headers()
             self.wfile.write(body)
-        elif self.path == "/api/state":
+        elif path == "/api/state":
             aliases = load_aliases()
             devices = {
                 mac: {**rec, "alias": aliases.get(mac, "")}
@@ -2463,7 +2569,7 @@ class WebHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()
             self.wfile.write(body)
-        elif self.path == "/api/health":
+        elif path == "/api/health":
             hist = load_history(1)
             last = hist[-1] if hist else {}
             body = json.dumps({
@@ -2478,7 +2584,27 @@ class WebHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()
             self.wfile.write(body)
-        elif self.path.startswith("/api/device"):
+        elif path == "/api/version":
+            body = json.dumps(
+                {"ok": True, "version": VERSION, "name": "netmon"},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(body)
+        elif path.startswith("/api/events"):
+            events = []
+            for h in load_history(10):
+                events.extend(h.get("ids", []))
+            body = json.dumps(
+                {"ok": True, "events": events[-50:]}, ensure_ascii=False
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(body)
+        elif path.startswith("/api/device"):
             from urllib.parse import parse_qs, urlparse
             qs = parse_qs(urlparse(self.path).query)
             mac = (qs.get("mac") or [""])[0].upper()
@@ -2502,7 +2628,7 @@ class WebHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()
             self.wfile.write(body)
-        elif self.path.startswith("/api/export"):
+        elif path.startswith("/api/export"):
             kind = "json" if "kind=json" in self.path else "csv"
             EXPORT_DIR.mkdir(exist_ok=True)
             stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -2521,12 +2647,21 @@ class WebHandler(BaseHTTPRequestHandler):
             )
             self.end_headers()
             self.wfile.write(path.read_bytes())
-        elif self.path == "/":
+        elif path == "/":
             body = PAGE.replace(
                 "__DEVICES_COUNT__", str(len(load_baseline()))
-            ).encode("utf-8")
+            ).replace("__VERSION__", VERSION).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            # mémorise le token en cookie pour que les fetch/exports restent authentifiés
+            if "token=" in self.path:
+                from urllib.parse import parse_qs, urlparse
+                tok = (parse_qs(urlparse(self.path).query).get("token") or [""])[0]
+                if tok:
+                    self.send_header(
+                        "Set-Cookie",
+                        f"netmon_token={tok}; Path=/; SameSite=Strict; HttpOnly",
+                    )
             self.end_headers()
             self.wfile.write(body)
         else:
@@ -2534,7 +2669,11 @@ class WebHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_POST(self):
-        if self.path == "/api/scan":
+        if not self._token_ok():
+            self._unauthorized()
+            return
+        path = self.path.split("?")[0]
+        if path == "/api/scan":
             try:
                 config = load_config()
                 baseline = load_baseline()
@@ -2555,7 +2694,7 @@ class WebHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(json.dumps({"ok": True, "message": "Scan lancé en arrière-plan."}).encode("utf-8"))
             return
-        if self.path == "/api/device/update":
+        if path == "/api/device/update":
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 data = json.loads(self.rfile.read(length).decode("utf-8"))
@@ -2594,7 +2733,38 @@ class WebHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
             return
-        if self.path == "/api/device/add":
+        if path == "/api/device/delete":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                data = json.loads(self.rfile.read(length).decode("utf-8"))
+                mac = str(data.get("mac") or "").strip().upper()
+                devices = load_baseline()
+                if mac not in devices:
+                    for m, r in devices.items():
+                        if r.get("ip") == str(data.get("ip") or "").strip():
+                            mac = m
+                            break
+                if mac not in devices:
+                    raise ValueError("Appareil introuvable")
+                devices.pop(mac, None)
+                save_baseline(devices)
+                ports = load_ports_base()
+                ports.pop(mac, None)
+                save_ports_base(ports)
+                aliases = load_aliases()
+                aliases.pop(mac, None)
+                save_aliases(aliases)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": True, "mac": mac}).encode("utf-8"))
+            except Exception as exc:
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+            return
+        if path == "/api/device/add":
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 data = json.loads(self.rfile.read(length).decode("utf-8"))
@@ -2663,8 +2833,49 @@ def start_web_server(config, foreground=False):
 # ---------------------------------------------------------------- cli
 
 
+def cli_status():
+    """Résumé rapide de l'état du réseau (console)."""
+    devices = load_baseline()
+    hist = load_history(1)
+    last = hist[0] if hist else {}
+    events = [e for h in load_history(10) for e in h.get("ids", [])]
+    print(f"netmon {VERSION}")
+    print(f"Appareils connus : {len(devices)}")
+    print(f"Dernier scan     : {last.get('ts', 'aucun')} — "
+          f"{last.get('online', 0)} en ligne")
+    print(f"Alertes IDS (10 derniers scans) : {len(events)}")
+    for e in events[:5]:
+        icon = "🔴" if e.get("level") == "CRIT" else "🟠"
+        print(f"  {icon} [{e.get('level')}] {e.get('msg')}")
+
+
+def cli_events():
+    """Affiche les dernières alertes IDS."""
+    events = [e for h in load_history(10) for e in h.get("ids", [])]
+    if not events:
+        print("✅ Aucun événement IDS — réseau calme.")
+        return
+    for e in events[:20]:
+        icon = "🔴" if e.get("level") == "CRIT" else "🟠"
+        print(f"{icon} [{e.get('level')}] {e.get('msg')}")
+
+
+def cli_export(kind):
+    """Exporte la base des appareils (csv/json) et affiche le chemin."""
+    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    if kind == "json":
+        path = export_devices_json(EXPORT_DIR / f"netmon_{stamp}.json")
+    else:
+        path = export_devices_csv(EXPORT_DIR / f"netmon_{stamp}.csv")
+    print(f"✅ Export écrit : {path}")
+    return path
+
+
 def main():
     parser = argparse.ArgumentParser(description="netmon — monitoring réseau + Telegram")
+    parser.add_argument("--version", action="version",
+                        version=f"netmon {VERSION}")
     parser.add_argument("--scan", action="store_true", help="un simple scan")
     parser.add_argument("--baseline", action="store_true",
                         help="déclare l'état actuel comme référence")
@@ -2674,13 +2885,29 @@ def main():
                         help="daemon + commandes Telegram (/scan, /status...)")
     parser.add_argument("--web", action="store_true",
                         help="dashboard web intégré")
+    parser.add_argument("--status", action="store_true",
+                        help="résumé de l'état (console)")
+    parser.add_argument("--events", action="store_true",
+                        help="dernières alertes IDS (console)")
+    parser.add_argument("--export", choices=["csv", "json"],
+                        help="exporte la base des appareils")
     parser.add_argument("--test-telegram", action="store_true",
                         help="envoie un message de test Telegram")
     args = parser.parse_args()
 
     if not any([args.scan, args.baseline, args.daemon, args.bot, args.web,
-                args.test_telegram]):
+                args.status, args.events, args.export, args.test_telegram]):
         parser.print_help()
+        return
+
+    if args.status:
+        cli_status()
+        return
+    if args.events:
+        cli_events()
+        return
+    if args.export:
+        cli_export(args.export)
         return
 
     config = load_config()
@@ -2694,7 +2921,12 @@ def main():
         sys.exit(0 if ok else 1)
 
     if args.baseline:
-        current = scan_network(config["network"])
+        try:
+            current = {}
+            for net in networks_to_scan(config):
+                current.update(scan_network(net))
+        except RuntimeError as exc:
+            sys.exit(f"[!] {exc}")
         save_baseline(current)
         print(f"[*] Baseline enregistrée : {len(current)} appareil(s) connus.")
         for mac, info in current.items():
@@ -2704,7 +2936,10 @@ def main():
 
     if args.scan:
         baseline = load_baseline()
-        current = run_scan(config, baseline)
+        try:
+            current = run_scan(config, baseline)
+        except RuntimeError as exc:
+            sys.exit(f"[!] {exc}")
         print(f"[*] Scan terminé : {len(current)} appareil(s) en ligne.")
         for mac, info in current.items():
             print(f"    - {mac} @ {info['ip']} ({info['vendor'] or '?'})")

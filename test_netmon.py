@@ -216,5 +216,44 @@ class TestReseau(unittest.TestCase):
         self.assertTrue(len(netmon.networks_to_scan({})) >= 1)
 
 
+class TestRobustesse(IsolateFiles):
+    def test_config_fusion_defauts(self):
+        cfg = netmon._merge_defaults({"network": "10.0.0.0/24"}, netmon.DEFAULT_CONFIG)
+        self.assertEqual("10.0.0.0/24", cfg["network"])
+        # valeurs par défaut présentes même si absentes de l'utilisateur
+        self.assertTrue(cfg["ids"]["enabled"])
+        self.assertEqual(8080, cfg["web"]["port"])
+
+    def test_atomic_write(self):
+        path = Path(self.tmp.name) / "atomic.json"
+        netmon.atomic_write_text(path, '{"ok": true}')
+        self.assertEqual({"ok": True}, netmon.json.loads(path.read_text()))
+        self.assertFalse(path.with_suffix(".json.tmp").exists())
+
+    def test_load_json_corrompu(self):
+        path = Path(self.tmp.name) / "bad.json"
+        path.write_text("{ pas du json", encoding="utf-8")
+        self.assertEqual({}, netmon._load_json(path, {}))
+
+    def test_historique_limite(self):
+        netmon.HISTORY_FILE = Path(self.tmp.name) / "hist.jsonl"
+        for i in range(5):
+            netmon.append_history({"n": i})
+        hist = netmon.load_history(2)
+        self.assertEqual([4, 3], [h["n"] for h in hist])
+
+    def test_export_csv_et_json(self):
+        netmon.save_baseline({"AA:AA:AA:AA:AA:AA": {"ip": "192.168.1.5",
+                                                   "vendor": "Test"}})
+        csv_path = netmon.export_devices_csv(Path(self.tmp.name) / "d.csv")
+        self.assertIn("AA:AA:AA:AA:AA:AA", csv_path.read_text(encoding="utf-8"))
+        json_path = netmon.export_devices_json(Path(self.tmp.name) / "d.json")
+        payload = netmon.json.loads(json_path.read_text(encoding="utf-8"))
+        self.assertIn("AA:AA:AA:AA:AA:AA", payload["devices"])
+
+    def test_version(self):
+        self.assertTrue(netmon.VERSION.startswith("5."))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -31,7 +31,8 @@
   },
   "web": {
     "port": 8080,
-    "bind": "0.0.0.0"
+    "bind": "0.0.0.0",
+    "token": ""
   },
   "telegram": {
     "bot_token": "COLLE_ICI_LE_TOKEN_DE_TON_BOT",

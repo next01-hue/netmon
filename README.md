@@ -1,18 +1,19 @@
 # netmon 🛡️📡
 
-**Monitoring réseau personnel avec alertes Telegram — conçu pour Termux (Android).**
+**Monitoring réseau personnel avec alertes Telegram et dashboard web — conçu pour Termux (Android).**
 
 netmon scanne ton réseau local, mémorise les appareils connus (baseline) et te prévient
-sur Telegram dès qu'un **nouvel appareil** se connecte (nouveau smartphone, voisin sur
-tx Wi-Fi, box piratée...). Idéal pour surveiller son réseau domestique.
+dès qu'un **nouvel appareil** apparaît ou qu'une **anomalie** réseau est détectée.
+Il fonctionne aussi bien en Wi-Fi qu'en LTE, et expose un dashboard web animé.
 
 - ✅ Python pur (stdlib) — **aucun `pip install` nécessaire**
-- ✅ Alertes Telegram (API officielle)
-- ✅ Baseline persistante dans `devices.json`
+- ✅ Alertes Telegram + notifications Android
+- ✅ Baseline persistante dans `devices.json` (écriture atomique anti-corruption)
 - ✅ Mode daemon : scan automatique toutes les X secondes
 - ✅ (v4) Dossier enrichi par appareil + graphique de présence + export CSV/JSON
-- ✅ (v5) **Bouclier SOC** : détection des petites anomalies (IP/MAC changées, ports qui ferment, DNS détourné), digest quotidien, multi-réseaux (WiFi + LTE)
-- ✅ (v5) **Bouclier SOC** : détection des petites anomalies, digest quotidien, multi-réseaux (WiFi + LTE)
+- ✅ (v5) **Bouclier SOC** : IP/MAC changées, port fermé, DNS détourné, passerelle changée, digest quotidien
+- ✅ (v5.2) Dashboard à onglets : **Vue d'ensemble / Appareils / Activité**, mémorisation de l'onglet
+- ✅ (v5.3) Logo radar SVG, favicon, PWA, token d'accès optionnel, suppression d'appareil, API `/api/version` et `/api/events`
 
 ---
 
@@ -56,81 +57,48 @@ bash install.sh
 
 > 💡 Ton réseau : tape `ip route` dans Termux, la ligne `default via ...` indique
 > ta passerelle ; le masque est souvent `/24` (192.168.1.0/24 ou 192.168.0.0/24).
+> Laisse `networks` vide pour une **détection automatique** (Wi-Fi, LTE, Ethernet).
 
-- `[args]` : les options passées à nmap. `--top-ports 100` = les 100 ports les plus
-  courants, avec détection de service/version (`-sV`). Pour plus de précision :
-  `["-sV", "-p", "1-65535"]` (scan complet, beaucoup plus long).
+### Options utiles (`config.json`)
 
-## 🚀 Utilisation
+- `interval_sec` : délai entre deux scans (300 = 5 min).
+- `networks` : liste explicite de réseaux à scanner (vide = auto).
+- `enrich` : hostname (reverse DNS), OS via TTL, bannière HTTP.
+- `ids` : détections IDS (ports suspects, `rescan_every`, `gateway_watch`, `dns_watch`).
+- `port_scan.args` : options nmap. `--top-ports 100` = les 100 ports les plus courants,
+  avec détection de service/version (`-sV`). Pour un scan complet : `["-sV", "-p", "1-65535"]`.
+- `web.token` : si renseigné, le dashboard et l'API exigent `?token=...`
+  (ou l'en-tête `X-Auth-Token`).
+
+Un modèle complet est fourni dans `config.example.json`.
+
+## 🚀 Utilisation (CLI)
 
 ```bash
+python3 netmon.py --version         # version
+python3 netmon.py --status          # résumé console (appareils, dernier scan, alertes)
+python3 netmon.py --events          # dernières alertes IDS
+python3 netmon.py --export csv      # exporte la base en CSV (json possible)
 python3 netmon.py --test-telegram   # vérifier la connexion Telegram
 python3 netmon.py --baseline        # enregistrer tes appareils actuels comme norme
 python3 netmon.py --scan            # scan unique + diff par rapport à la baseline
 python3 netmon.py --daemon          # surveillance continue
-python3 netmon.py --bot             # daemon + télécommande par messages Telegram
+python3 netmon.py --bot             # daemon + télécommande Telegram
+python3 netmon.py --bot --web       # daemon + Telegram + dashboard web
 ```
+
+Sans aucun argument, l'aide s'affiche.
+
+### Lancer le daemon en arrière-plan (Termux)
+
+```bash
+cd ~/netmon
+nohup python3 netmon.py --bot --web >> netmon.log 2>&1 & disown
+```
+
+Dashboard : **http://127.0.0.1:8080** (ou `http://<IP-du-téléphone>:8080` sur le même Wi-Fi).
 
 ## 🤖 Contrôle à distance par Telegram (`--bot`)
-
-Le mode bot lance les scans automatiques **et** traite tes messages — ton outil se pilote donc entièrement depuis Telegram, même à des kilomètres :
-
-## 🛡️ Détections IDS intégrées (v3)
-
-Au-delà des **nouveaux appareils**, netmon surveille les comportements anormaux :
-
-| Détection | Ligne d'alerte | Ce que ça dévoie |
-|---|---|---|
-| Appareil inconnu | 🚨 **Nouveau appareil** | intrus (voisin, attaqu physique...) |
-| Nouveau **port ouvert** sur un appareil connu | 🟠 **WARN — nouveau port** | logiciel hébergé suspect installé |
-| **Port suspect** ouvert (telnet 23, SMB 445, RDP 3389, ADB 5555…) | 🔴 **CRIT — port suspect** | service dangereux exposé |
-| MAC de la **passerelle a changé** | 🔴 **CRIT — ARP-spoofing possible ?** | un pirate se fait passer pour ta box (MITM) |
-| **IP de la passerelle changée** | 🔴 **CRIT — routeur changé ?** | nouvelle IP de la box = prise de contrôle possible |
-| **DNS modifié** | 🔴 **CRIT — DNS détourné ?** | résolveur qui change (jailbreak, rogue DNS, téléphone piraté) |
-| **IP d'un appareil connu changée** | 🟠 **WARN — IP réassignée** | l'appareil a changé de sous-réseau / DHCP suspect |
-| **MAC d'un appareil connu changée** | 🟠 **WARN — MAC modifiée** | randomisation / usurpation d'identité |
-| **Port qui **ferme** sur un connu** | 🟠 **WARN — port fermé** | service arrêté / tentative de dégradation |
-
-- Les alertes sont aussi dans `history.jsonl` (champ `ids`) et consultables via `/events`.
-- La baseline des ports viv dans `ports.json` (diff automatique à chaque pulse).
-- Configurable dans la section `ids` du `config.json` (désactiver casuellement `watch_known`,
-  ajouter des ports suspects, fixer `rescan_every` : 1 = pulse à chaque cycle, 3 = un cycle sur trois).
-
-**Limiter les faux positifs** : après un changement légitime (mise à jour de la box, service que tu installes toi-même), les alertes `/events` te préviennent à tort. La méthode pro : tu **vérifies** que l'événement est bénin puis tu effaces la baseline concernée (`rm ports.json` → le prochain scan la recrée) — c'est le classique cycle IDS « alerte → investigation → triage ». Réseau calme = pas d'events ; un changement inexplicable = une vraie piste d'intrusion.
-
-## 🕵️ Dossiers enrichis (v4)
-
-Chaque appareil obtient un vrai dossier d'identité dans `devices.json` :
-
-| Info | Comment ça s'obtient |
-|---|---|
-| **Hostname** | reverse DNS de l'IP |
-| **OS (TTL)** | 1 ping ICMP : TTL 128 → Windows, 64 → Linux/Android/macOS, 255 → équipement réseau |
-| **Bannière HTTP** | entêtes `Server` / auth des ports 80/8080 (révèle souvent le modèle exact de la TV/box !) |
-| **Type** | heuristique fabricant + ports + hostname : Box/routeur, TV, Chromecast, Apple TV, iPhone, imprimante, NAS, caméra IP, PC Windows, Raspberry Pi, domotique… avec un **% de confiance** |
-| **Présence** | `first_seen` (1er contact), `last_seen`, compteur de scans où il était là |
-
-Le tout configurable dans `config.json` :
-
-```json
-"enrich": {
-  "enabled": true,
-  "reverse_dns": true,
-  "ping_ttl": true,
-  "compare_gateway": true
-}
-```
-
-> Remarque : le « pulse » IDS périodique tourne désormais sur **tous** les appareils
-> connus (pas seulement quand un inconnu apparaît) — ports **et** dossier se
-> rafraîchissent au rythme de `rescan_every`.
-
-| Commande | Effet |
-|---|---|
-| `/info <ip>` | dossier complet d'un appareil : fabricant, hostname, type (confiance), OS, ports, bannière HTTP, 1er/dernier contact |
-| `/export` | reçois `devices` en **CSV** ; `/export json` pour le dossier complet en JSON |
-| `/events` | dernières alertes IDS |
-| `/digest` | **digest quotidien** SOC : résumé scans + alertes critiques |
 
 | Commande | Effet |
 |---|---|
@@ -138,26 +106,97 @@ Le tout configurable dans `config.json` :
 | `/status` | heure du dernier scan + nombre d'appareils en ligne |
 | `/scan` | déclenche un scan immédiat (+ alertes habituelles) |
 | `/devices` | liste des appareils connus (baseline) + leurs alias |
-| `/name <ip> <nom>` | renomme un appareil (ex: `/name 192.168.1.42 TV salon`) — enregistré dans `aliases.json` |
+| `/name <ip> <nom>` | renomme un appareil (ex : `/name 192.168.1.42 TV salon`) |
 | `/unknown` | appareils détectés lors du dernier scan |
 | `/recent` | les 5 derniers scans |
 | `/events` | dernières alertes IDS |
-| `/info <ip>` | dossier détaillé d'un appareil 🕵️ (v4) |
-| `/export` | base envoyée en document : CSV (`/export`) ou JSON (`/export json`) (v4) |
+| `/info <ip>` | dossier détaillé d'un appareil 🕵️ |
+| `/export [json]` | base envoyée en document : CSV (défaut) ou JSON |
+| `/digest` | digest quotidien SOC : résumé scans + alertes critiques |
+| `/analyse` | analyse SOC enrichie (menace, derniers événements, plan d'action) |
 
-🛡️ Sécurité intégrée : **seul le chat configuré** (`chat_id` du `config.json`) obtient une réponse — les autres sont ignorés.
+🛡️ **Sécurité intégrée** : seul le chat configuré (`chat_id` du `config.json`) obtient
+une réponse — les autres sont ignorés.
 
-Résultat sur Telegram quand un inconnu apparaît :
+## 🛡️ Détections IDS intégrées
 
+Au-delà des **nouveaux appareils**, netmon surveille les comportements anormaux :
+
+| Détection | Niveau | Ce que ça révèle |
+|---|---|---|
+| Appareil inconnu | 🚨 | intrus (voisin, attaque physique…) |
+| Nouveau **port ouvert** sur un appareil connu | 🟠 WARN | logiciel ou service suspect installé |
+| **Port suspect** (telnet 23, SMB 445, RDP 3389, ADB 5555…) | 🔴 CRIT | service dangereux exposé |
+| **MAC de la passerelle changée** | 🔴 CRIT | ARP-spoofing possible (MITM) |
+| **IP de la passerelle changée** | 🔴 CRIT | routeur remplacé / prise de contrôle |
+| **DNS modifié** | 🔴 CRIT | rogue DNS / téléphone compromis |
+| **IP d'un appareil connu changée** | 🟠 WARN | DHCP suspect / changement de sous-réseau |
+| **MAC d'un appareil connu changée** | 🟠 WARN | randomisation / usurpation |
+| **Port fermé** sur un appareil connu | 🟠 WARN | service arrêté / dégradation |
+
+- Les alertes sont aussi dans `history.jsonl` (champ `ids`) et via `/events`.
+- La baseline des ports vit dans `ports.json` (diff à chaque pulse).
+- Les alertes **CRIT** sont rejouées systématiquement (pas de cooldown) ; les autres
+  sont limitées par un cooldown d'une heure.
+
+**Limiter les faux positifs** : après un changement légitime (mise à jour de la box,
+service que tu installes toi-même), tu **vérifies** l'événement puis tu effaces la
+baseline concernée (`rm ports.json` → le prochain scan la recrée). C'est le cycle IDS
+classique « alerte → investigation → triage ».
+
+## 🕵️ Dossiers enrichis
+
+Chaque appareil obtient un vrai dossier d'identité dans `devices.json` :
+
+| Info | Comment ça s'obtient |
+|---|---|
+| **Hostname** | reverse DNS de l'IP |
+| **OS (TTL)** | 1 ping ICMP : TTL 128 → Windows, 64 → Linux/Android/macOS, 255 → équipement réseau |
+| **Bannière HTTP** | entêtes `Server` / auth des ports 80/8080 |
+| **Type** | heuristique fabricant + ports + hostname : Box, TV, Chromecast, iPhone, imprimante, NAS, caméra, Raspberry Pi… avec un **% de confiance** |
+| **Présence** | `first_seen`, `last_seen`, compteur de scans |
+
+## 📊 Dashboard web
+
+Trois onglets simples :
+
+| Onglet | Contenu |
+|---|---|
+| 📡 **Vue d'ensemble** | stats clés, équipe SOC, niveau de menace, événements, plan d'action |
+| 🕵️ **Appareils** | liste complète (recherche, filtre, ajout), détail, édition, **suppression** |
+| 📈 **Activité** | graphique de présence, historique des scans, exports CSV/JSON |
+
+- L'onglet actif est **mémorisé** après rechargement.
+- Le dashboard se rafraîchit automatiquement et reste lisible sur mobile.
+- `POST /api/scan` déclenche un scan depuis l'interface.
+
+### API HTTP
+
+| Route | Méthode | Rôle |
+|---|---|---|
+| `/` | GET | dashboard |
+| `/api/state` | GET | appareils + historique |
+| `/api/health` | GET | état du daemon |
+| `/api/version` | GET | nom + version |
+| `/api/events` | GET | 50 dernières alertes IDS |
+| `/api/device?mac=...` | GET | dossier d'un appareil |
+| `/api/scan` | POST | scan immédiat |
+| `/api/device/add` | POST | ajouter un appareil |
+| `/api/device/update` | POST | modifier un appareil |
+| `/api/device/delete` | POST | supprimer un appareil |
+| `/api/export` | GET | export CSV (`?kind=json` pour JSON) |
+| `/manifest.webmanifest` | GET | manifeste PWA |
+
+Si `web.token` est configuré, ajoute `?token=<token>` à chaque URL.
+
+## 🧪 Tests
+
+```bash
+python3 test_netmon.py
 ```
-🚨 Nouveaux appareils sur le réseau
-📱 3C:5A:B4:XX:XX:XX @ 192.168.1.42 (Xiaomi Communications)
 
-🔍 192.168.1.42 — 3 port(s) ouvert(s)
-   • 22/tcp ssh (OpenSSH 8.2)
-   • 80/tcp http (nginx 1.18.0)
-   • 443/tcp https
-```
+Les tests sont **100 % offline** (30 tests) : TTL/OS, classification, OUI, export,
+détections IDS, robustesse des fichiers et fusion de configuration.
 
 ## ⏰ Lancer au démarrage (Termux:Boot)
 
@@ -170,18 +209,20 @@ mkdir -p ~/.termux/boot
 cat > ~/.termux/boot/netmon.sh <<'EOF'
 #!/data/data/com.termux/files/usr/bin/sh
 termux-wake-lock
-cd ~/netmon && python3 netmon.py --daemon >> log.txt 2>&1 &
+cd ~/netmon && python3 netmon.py --bot --web >> netmon.log 2>&1 &
 EOF
 chmod +x ~/.termux/boot/netmon.sh
 ```
 
-## 🧠 Idées d'évolution (pour aller plus loin)
+## 🧠 Pistes d'évolution
 
-- [x] Scan de ports sur les nouveaux appareils (`nmap -sV`) ✅
-- [x] Dossiers enrichis : hostname, TTL OS, bannière HTTP, classification ✅ (v4)
-- [x] Export CSV / JSON + graphique de présence dans le dashboard ✅ (v4)
-- [ ] Notification avec capture d'écran / image du scan
-- [ ] Alertes automatiques Telegram sur changement sans ta commande (déjà actif en mode daemon/bot via les scans périodiques 🎉)
+- [x] Scan de ports sur les nouveaux appareils (`nmap -sV`)
+- [x] Dossiers enrichis : hostname, TTL OS, bannière HTTP, classification
+- [x] Export CSV / JSON + graphique de présence
+- [x] Bouclier SOC : anomalies, digest, escalade CRIT, multi-réseaux
+- [x] Dashboard à onglets, logo, PWA, token d'accès
+- [ ] Capture d'écran / image du scan dans les notifications
+- [ ] Détection d'intrusion par analyse de paquets (Suricata-like)
 
 ---
 Projet éducatif — apprendre la cybersécurité défensive sur mobile. 🐍
