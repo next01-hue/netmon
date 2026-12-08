@@ -1834,7 +1834,8 @@ PAGE = """<!doctype html>
 
 <script>
 const $ = (id) => document.getElementById(id);
-const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;","\\"":"&quot;"}[c]));
+const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' };
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ESC_MAP[c] || c);
 let state = { devices: {}, history: [] };
 let typeFilterValue = "";
 
