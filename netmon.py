@@ -359,15 +359,16 @@ def ids_gateway_guard(config, ids_events):
         state = json.loads(GWSTATE_FILE.read_text(encoding="utf-8"))
     old_mac = state.get("mac", "")
     if old_mac and old_mac != mac:
-        ids_events.append({
-            "level": "CRIT",
-            "type": "arp_change",
-            "msg": (f"MAC de la passerelle {ip} a changé : "
-                    f"{old_mac} → {mac} (attaque ARP-spoofing possible ?)"),
-        })
+        if alert_fresh(f"arp_change:{mac}", force=True):
+            ids_events.append({
+                "level": "CRIT",
+                "type": "arp_change",
+                "msg": (f"MAC de la passerelle {ip} a changé : "
+                        f"{old_mac} → {mac} (attaque ARP-spoofing possible ?)"),
+            })
     old_ip = state.get("ip", "")
     if old_ip and old_ip != ip:
-        if alert_fresh(f"gateway_ip:{old_ip}->{ip}"):
+        if alert_fresh(f"gateway_ip:{old_ip}->{ip}", force=True):
             ids_events.append({
                 "level": "CRIT",
                 "type": "gateway_ip_change",
@@ -388,7 +389,7 @@ def ids_check_ports(config, ip, mac, entries, prior_ports, ids_events, warn_new=
     for port, service, _version in entries:
         ports_now.append(f"{port}/tcp {service}")
         if int(port) in suspicious:
-            if not alert_fresh(f"suspicious:{ip}:{port}"):
+            if not alert_fresh(f"suspicious:{ip}:{port}", force=True):
                 continue
             ids_events.append({
                 "level": "CRIT",
@@ -424,11 +425,14 @@ def ids_check_ports(config, ip, mac, entries, prior_ports, ids_events, warn_new=
     return ports_now
 
 
-def alert_fresh(key, cooldown=ALERT_COOLDOWN):
-    """Cooldown anti-doublon : une même alerte (clé) n'est rejouée qu'après le cooldown."""
+def alert_fresh(key, cooldown=ALERT_COOLDOWN, force=False):
+    """Cooldown anti-doublon : une même alerte (clé) n'est rejouée qu'après le cooldown.
+
+    `force=True` pour les CRIT : l'alerte est toujours rejouée (escalade SOC).
+    """
     now = time.time()
     last = LAST_ALERTS.get(key, 0.0)
-    if now - last < cooldown:
+    if not force and now - last < cooldown:
         return False
     LAST_ALERTS[key] = now
     return True
@@ -465,7 +469,7 @@ def ids_check_dns(config, ids_events):
             state = {}
     old = state.get("servers") or []
     if old and old != servers:
-        if alert_fresh("dns_change"):
+        if alert_fresh("dns_change", force=True):
             ids_events.append({
                 "level": "CRIT",
                 "type": "dns_change",
@@ -1153,6 +1157,8 @@ def network_context(config):
         lines.append("Aucun port à haut risque détecté.")
     if events:
         lines.append(f"Événements IDS récents : {len(events)}")
+        for e in events[-5:]:
+            lines.append(f"• [{e.get('level')}] {e.get('msg', '')}")
     return "\n".join(lines)
 
 
@@ -1534,6 +1540,16 @@ PAGE = """<!doctype html>
   .port-count { font-family:'JetBrains Mono',monospace; font-size:10px; color:#9fc0ff; }
   .footer { color:#5f6976; font-size:9px; margin-top:14px; display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; }
   .footer a { color:#8aa7a1; }
+  @keyframes netmonPulse { 0%,100% { opacity:1; transform:scale(1); } 50% { opacity:.45; transform:scale(.75); } }
+  @keyframes panelIn { from { opacity:0; transform:translateY(10px); } to { opacity:1; transform:translateY(0); } }
+  @keyframes threatBlink { 0%,100% { box-shadow:0 0 0 0 rgba(255,93,143,.45); } 50% { box-shadow:0 0 18px 2px rgba(255,93,143,.55); } }
+  .live i { animation: netmonPulse 1.6s ease-in-out infinite; }
+  .panel { animation: panelIn .55s cubic-bezier(.2,.8,.2,1) both; }
+  .hero { animation: panelIn .6s .08s ease both; }
+  #threatBadge.crit { animation: threatBlink 1.2s ease-in-out infinite; }
+  .stat b { font-variant-numeric: tabular-nums; }
+  body.theme-light #threatBadge.crit { animation: none; }
+
   @media (max-width:760px) {
     .app { padding: 0 12px 20px; }
     .topbar { height: auto; padding: 10px 0; }
