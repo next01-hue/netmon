@@ -2201,6 +2201,8 @@ def analyze_ip(target, deep=True, online=True):
             raise ValueError(f"IP ou nom d'hôte introuvable : {raw}")
         if not resolved:
             raise ValueError(f"IP ou nom d'hôte introuvable : {raw}")
+        # Privilégie IPv4 : les scans nmap et la géolocalisation y sont plus fiables.
+        resolved.sort(key=lambda a: 0 if ":" not in a else 1)
         ip = resolved[0]
     obj = ipaddress.ip_address(ip)
     result = {
@@ -3484,11 +3486,28 @@ async function runAnalysis(kind, url, outId) {
   if (!out) return;
   out.innerHTML = `<span class="muted">⏳ Analyse en cours…</span>`;
   try {
-    const res = await fetch(url, { cache: "no-store" });
-    const data = await res.json();
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 120000);
+    let res;
+    try {
+      res = await fetch(url, { cache: "no-store", signal: ctrl.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+    const raw = await res.text();
+    let data;
+    try { data = JSON.parse(raw); }
+    catch { throw new Error("réponse invalide (HTTP " + res.status + ")"); }
+    if (!res.ok || data.ok === false) {
+      out.innerHTML = anaError({ error: data.error || ("HTTP " + res.status) });
+      return;
+    }
     out.innerHTML = kind === "ip" ? ipView(data) : kind === "mac" ? macView(data) : netView(data);
   } catch (e) {
-    out.innerHTML = `<div class="error">❌ ${esc(String(e))}</div>`;
+    const msg = e && e.name === "AbortError"
+      ? "délai dépassé — le réseau ne répond pas"
+      : String(e);
+    out.innerHTML = `<div class="error">❌ ${esc(msg)}<br><small class="muted">Vérifie que le daemon est actif, puis réessaie.</small></div>`;
   }
 }
 
