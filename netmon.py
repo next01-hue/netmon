@@ -59,6 +59,7 @@ ALIAS_FILE = BASE_DIR / "aliases.json"
 PORTS_FILE = BASE_DIR / "ports.json"
 GWSTATE_FILE = BASE_DIR / "gw.json"
 DNSSTATE_FILE = BASE_DIR / "dns.json"
+HONEYPOT_FILE = BASE_DIR / "honeypot.jsonl"
 EXPORT_DIR = BASE_DIR / "export"
 
 # État partagé entre le daemon de scan et le bot Telegram
@@ -1239,21 +1240,32 @@ def describe(mac, info):
     return line
 
 
-def run_scan(config, baseline):
+def scan_origin(network):
+    """Interface et IP locales d'où part le scan d'un sous-réseau."""
+    for iface, ip, cidr in interface_addresses():
+        if cidr == network:
+            return {"interface": iface, "source_ip": ip}
+    return {"interface": "", "source_ip": ""}
+
+
+def run_scan(config, baseline, trigger="auto"):
     """Point d'entrée de scan : thread-safe (daemon et bot cohabitent).
 
     Parcourt toutes les interfaces actives détectées (WiFi, LTE/WWAN, Ethernet).
+    `trigger` trace l'origine : daemon, auto, dashboard, telegram ou cli.
     """
     with SCAN_LOCK:
         results = []
         for network in networks_to_scan(config):
-            results.append(_scan_once(config, baseline, network))
+            results.append(_scan_once(config, baseline, network, trigger))
         return results[-1] if results else {}
 
 
-def _scan_once(config, baseline, network):
+def _scan_once(config, baseline, network, trigger="auto"):
     """Scan d'un réseau donné → {mac: {"ip":..., "vendor":...}}."""
-    print(f"[*] Scan de {network} ...")
+    origin = scan_origin(network)
+    print(f"[*] Scan de {network} (origine : {trigger} · {origin['interface'] or '?'} "
+          f"{origin['source_ip'] or ''}) ...")
     current = scan_network(network)
     own = local_ipv4_addresses()
     current = {mac: info for mac, info in current.items()
@@ -1291,6 +1303,10 @@ def _scan_once(config, baseline, network):
     ids_events = []
     history_entry = {
         "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "trigger": trigger,
+        "target": network,
+        "interface": origin["interface"],
+        "source_ip": origin["source_ip"],
         "online": len(current),
         "online_ips": sorted(info["ip"] for info in current.values()),
         "new": [],
@@ -1476,7 +1492,7 @@ def run_daemon(config):
     last_digest_day = ""
     while True:
         try:
-            run_scan(config, baseline)
+            run_scan(config, baseline, trigger="daemon")
         except Exception as exc:
             print(f"[!] Erreur pendant le scan : {exc}")
         now = datetime.now()
@@ -1612,6 +1628,7 @@ def bot_respond(config, chat_id, text):
             "/ip <ip|domaine> — analyse complète d'une IP\n"
             "/mac <mac> — analyse d'une adresse MAC (fabricant, type)\n"
             "/net — analyse du réseau local (interfaces, passerelle, DNS, Wi-Fi)\n"
+            "/detections — scans adverses détectés (ports-leurres)\n"
             "/scan — lancer un scan immédiatement\n"
             "/devices — appareils connus\n"
             "/name <ip> <nom> — renommer un appareil (ex : /name 192.168.1.42 TV salon)\n"
@@ -1645,6 +1662,17 @@ def bot_respond(config, chat_id, text):
             f"({html.escape(str(w.get('state') or 'inconnu'))})\n"
             f"🧭 nmap : {'OK' if d.get('nmap') else 'absent'}"
         ))
+    elif cmd in ("/detections", "/scans", "/leurres"):
+        events = load_honeypot(15)
+        if not events:
+            send_telegram(config, "🛡️ Aucun scan adverse détecté pour le moment.")
+        else:
+            lines = "\n".join(
+                f"• <code>{html.escape(str(e.get('ip')))}</code> · port "
+                f"{html.escape(str(e.get('port')))} · {html.escape(str(e.get('ts')))}"
+                for e in events
+            )
+            send_telegram(config, f"🕵️ <b>Scans détectés ({len(events)})</b>\n{lines}")
     elif cmd in ("/ip", "/mac", "/net"):
         parts = text.split(maxsplit=1)
         arg = parts[1].strip() if len(parts) > 1 else ""
@@ -1668,7 +1696,7 @@ def bot_respond(config, chat_id, text):
             send_telegram(config, f"❌ Analyse impossible : {html.escape(str(exc))}")
     elif cmd == "/scan":
         send_telegram(config, "⏳ Scan en cours...")
-        run_scan(config, load_baseline())
+        run_scan(config, load_baseline(), trigger="telegram")
     elif cmd == "/name":
         parts = text.split(maxsplit=2)
         if len(parts) < 3:
@@ -1843,7 +1871,7 @@ def run_bot(config):
         baseline = load_baseline()
         while True:
             try:
-                run_scan(config, baseline)
+                run_scan(config, baseline, trigger="auto")
             except Exception as exc:
                 print(f"[!] Scan périodique : {exc}")
             time.sleep(interval)
@@ -1869,6 +1897,118 @@ def run_bot(config):
                 # une commande qui plante ne doit pas arrêter la surveillance
                 print(f"[!] Erreur de traitement de « {text} » : {exc}")
         time.sleep(1)
+
+
+# ---------------------------------------------------------------- honeypot
+
+_HONEYPOT_LAST = {}
+_HONEYPOT_LOCK = threading.Lock()
+_HONEYPOT_STARTED = False
+
+
+def load_honeypot(limit=100):
+    """Derniers coups sur les ports-leurres (plus récent en premier)."""
+    if not HONEYPOT_FILE.exists():
+        return []
+    out = []
+    try:
+        lines = HONEYPOT_FILE.read_text(encoding="utf-8").splitlines()[-limit:]
+    except Exception:
+        return []
+    for line in lines:
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    out.reverse()
+    return out
+
+
+def append_honeypot(event):
+    with _HONEYPOT_LOCK:
+        try:
+            with HONEYPOT_FILE.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+        except Exception as exc:
+            print(f"[!] Honeypot : écriture impossible ({exc})")
+            return
+    try:
+        if HONEYPOT_FILE.stat().st_size > 300_000:
+            lines = HONEYPOT_FILE.read_text(encoding="utf-8").splitlines()[-500:]
+            atomic_write_text(HONEYPOT_FILE, "\n".join(lines) + "\n")
+    except Exception:
+        pass
+
+
+def _honeypot_listener(port, config, own):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind(("0.0.0.0", port))
+        sock.listen(8)
+    except OSError as exc:
+        print(f"[!] Leurre port {port} indisponible : {exc}")
+        sock.close()
+        return
+    print(f"[*] Leurre réseau actif sur le port {port}")
+    while True:
+        try:
+            conn, addr = sock.accept()
+        except OSError:
+            time.sleep(1)
+            continue
+        ip = addr[0]
+        data = b""
+        try:
+            conn.settimeout(1.5)
+            try:
+                data = conn.recv(200)
+            except Exception:
+                pass
+        finally:
+            conn.close()
+        if ip.startswith("127.") or ip in own or ip in local_ipv4_addresses():
+            continue
+        now = time.time()
+        with _HONEYPOT_LOCK:
+            if now - _HONEYPOT_LAST.get(ip, 0) < 300:
+                continue
+            _HONEYPOT_LAST[ip] = now
+        event = {
+            "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "ip": ip,
+            "port": port,
+            "preview": data[:60].decode("utf-8", "ignore"),
+        }
+        append_honeypot(event)
+        print(f"[!] SCAN DÉTECTÉ depuis {ip} (port leurre {port})")
+        if (config.get("honeypot") or {}).get("alert", True):
+            send_telegram(config, (
+                "🕵️ <b>Scan détecté sur le réseau</b>\n"
+                f"📍 Source : <code>{html.escape(ip)}</code>\n"
+                f"🔌 Port leurre : {port}\n"
+                f"🕐 {event['ts']}\n\n"
+                "Un appareil du Wi-Fi semble scanner les ports de ce téléphone."
+            ))
+
+
+def start_honeypot(config):
+    """Lance les ports-leurres qui détectent les scans venus du réseau."""
+    global _HONEYPOT_STARTED
+    cfg = config.get("honeypot") or {}
+    if not cfg.get("enabled", True) or _HONEYPOT_STARTED:
+        return
+    ports = cfg.get("ports") or [2323, 4444, 9999, 12345]
+    own = local_ipv4_addresses()
+    for raw in ports:
+        try:
+            port = int(raw)
+        except (TypeError, ValueError):
+            continue
+        threading.Thread(
+            target=_honeypot_listener, args=(port, config, own), daemon=True
+        ).start()
+    _HONEYPOT_STARTED = True
 
 
 # ---------------------------------------------------------------- analyse
@@ -3045,6 +3185,27 @@ PAGE = """<!doctype html>
     </div>
   </section>
 
+  <section class="panel" data-tab="analysis">
+    <div class="panel-head">
+      <div>
+        <p class="eyebrow">TRAÇABILITÉ</p>
+        <h2>🧭 Origine des scans &amp; scans détectés</h2>
+      </div>
+      <button class="btn" id="hpRefresh" type="button">↻ Rafraîchir</button>
+    </div>
+    <div class="analy-grid">
+      <div class="analy-card">
+        <h3>🧭 Mes scans — qui, quand, d'où</h3>
+        <div id="scanOrigin" class="analy-result"><span class="muted">Chargement…</span></div>
+      </div>
+      <div class="analy-card">
+        <h3>🕵️ Scans détectés sur le réseau (ports-leurres)</h3>
+        <div id="honeypotList" class="analy-result"><span class="muted">Chargement…</span></div>
+      </div>
+    </div>
+    <p class="muted" style="margin-top:10px">💡 Les ports-leurres (<code>2323</code>, <code>4444</code>, <code>9999</code>, <code>12345</code>) ne servent à rien : si un appareil les contacte, c'est qu'il scanne le réseau. Son IP est enregistrée et une alerte Telegram est envoyée.</p>
+  </section>
+
   <div class="footer">
     <span>netmon v__VERSION__ · API : <a href="/api/state">/api/state</a></span>
     <span>Rafraîchissement auto : 10 s</span>
@@ -3310,12 +3471,61 @@ function renderStats() {
   $("statScans").textContent = hist.length;
 }
 
+const TRIGGER_LABEL = {
+  daemon: "Automatique (daemon)",
+  auto: "Automatique",
+  dashboard: "Bouton Dashboard",
+  telegram: "Commande Telegram",
+  cli: "Ligne de commande",
+};
+
+function renderScanOrigin() {
+  const el = $("scanOrigin");
+  if (!el) return;
+  const hist = (state.history || []).slice(0, 12);
+  if (!hist.length) {
+    el.innerHTML = `<div class="muted">Aucun scan enregistré.</div>`;
+    return;
+  }
+  el.innerHTML = hist.map(h => {
+    const label = TRIGGER_LABEL[h.trigger] || h.trigger || "—";
+    const where = [h.interface, h.source_ip].filter(Boolean).join(" · ") || "—";
+    return `<div class="kv">
+      <span>${esc(h.ts)}</span>
+      <b>${esc(label)}<br><small class="muted">${esc(where)} → ${esc(h.target || "—")} · ${h.online ?? 0} en ligne</small></b>
+    </div>`;
+  }).join("");
+}
+
+async function loadHoneypot() {
+  const el = $("honeypotList");
+  if (!el) return;
+  try {
+    const res = await fetch("/api/honeypot", { cache: "no-store" });
+    const data = await res.json();
+    const events = data.events || [];
+    if (!events.length) {
+      el.innerHTML = `<div class="muted">Aucun scan adverse détecté pour le moment. 🛡️</div>`;
+      return;
+    }
+    el.innerHTML = events.map(e => `<div class="kv">
+      <span>${esc(e.ts)}</span>
+      <b><code>${esc(e.ip)}</code> · port ${esc(e.port)}</b>
+    </div>`).join("");
+  } catch (e) {
+    el.innerHTML = `<div class="muted">Détection indisponible.</div>`;
+  }
+}
+
+$("hpRefresh")?.addEventListener("click", () => { renderScanOrigin(); loadHoneypot(); });
+
 function renderAll() {
   renderStats();
   renderDevices();
   renderSOC();
   renderHistory();
   renderChart();
+  renderScanOrigin();
 }
 
 
@@ -3631,6 +3841,7 @@ async function loadState() {
     if (healthRes.ok) window._health = await healthRes.json();
     renderAll();
     loadDiagnostics();
+    loadHoneypot();
   } catch (e) {
     console.error(e);
   }
@@ -3948,6 +4159,15 @@ class WebHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()
             self.wfile.write(body)
+        elif path == "/api/honeypot":
+            body = json.dumps(
+                {"ok": True, "events": load_honeypot(100)},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(body)
         elif path == "/api/diagnostics":
             body = json.dumps(
                 network_diagnostics(load_config()), ensure_ascii=False
@@ -4084,7 +4304,7 @@ class WebHandler(BaseHTTPRequestHandler):
                 return
             def worker():
                 try:
-                    run_scan(config, baseline)
+                    run_scan(config, baseline, trigger="dashboard")
                 except Exception as exc:
                     print(f"[!] scan error: {exc}", file=sys.stderr)
             threading.Thread(target=worker, daemon=True).start()
@@ -4356,7 +4576,7 @@ def main():
     if args.scan:
         baseline = load_baseline()
         try:
-            current = run_scan(config, baseline)
+            current = run_scan(config, baseline, trigger="cli")
         except RuntimeError as exc:
             sys.exit(f"[!] {exc}")
         print(f"[*] Scan terminé : {len(current)} appareil(s) en ligne.")
@@ -4367,6 +4587,12 @@ def main():
 
     daemon = args.daemon
     web = args.web
+
+    if daemon or args.bot or web:
+        try:
+            start_honeypot(config)
+        except Exception as exc:
+            print(f"[!] Honeypot : {exc}")
 
     if web:
         start_web_server(config, foreground=not (daemon or args.bot))

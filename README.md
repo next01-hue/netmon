@@ -65,6 +65,8 @@ bash install.sh
 - `networks` : liste explicite de réseaux à scanner (vide = auto).
 - `enrich` : hostname (reverse DNS), OS via TTL, bannière HTTP.
 - `ids` : détections IDS (ports suspects, `rescan_every`, `gateway_watch`, `dns_watch`).
+- `honeypot` : ports-leurres anti-scan. `enabled` (défaut `true`), `ports`
+  (`[2323, 4444, 9999, 12345]`), `alert` (alerte Telegram, défaut `true`).
 - `port_scan.args` : options nmap. `--top-ports 100` = les 100 ports les plus courants,
   avec détection de service/version (`-sV`). Pour un scan complet : `["-sV", "-p", "1-65535"]`.
 - `web.token` : si renseigné, le dashboard et l'API exigent `?token=...`
@@ -131,6 +133,7 @@ curl -s http://127.0.0.1:8080/api/health
 | `/ip <ip\|domaine>` | analyse complète d'une IP (ports, services, web, TLS, whois) 🔬 |
 | `/mac <mac>` | analyse d'une adresse MAC (fabricant OUI, type, MAC aléatoire) 🔬 |
 | `/net` | analyse du réseau local (interfaces, passerelle, DNS, Wi-Fi, IP publique) 🔬 |
+| `/detections` | scans adverses détectés par les ports-leurres, avec l'IP source 🕵️ |
 | `/scan` | déclenche un scan immédiat (+ alertes habituelles) |
 | `/devices` | liste des appareils connus (baseline) + leurs alias |
 | `/name <ip> <nom>` | renomme un appareil (ex : `/name 192.168.1.42 TV salon`) |
@@ -170,6 +173,21 @@ Au-delà des **nouveaux appareils**, netmon surveille les comportements anormaux
 service que tu installes toi-même), tu **vérifies** l'événement puis tu effaces la
 baseline concernée (`rm ports.json` → le prochain scan la recrée). C'est le cycle IDS
 classique « alerte → investigation → triage ».
+
+## 🧭 Origine des scans & ports-leurres
+
+- **Chaque scan de netmon est tracé** : heure, déclencheur (`daemon`, `dashboard`,
+  `telegram`, `cli`), interface utilisée (`wlan0`, `rmnet_data0`…), IP de départ et
+  sous-réseau ciblé. C'est visible dans l'onglet **Analyse** et via `/recent`.
+- **Ports-leurres (honeypot)** : netmon ouvre des ports factices inutilisés
+  (`2323`, `4444`, `9999`, `12345`). Aucun service légitime ne doit les contacter.
+  Si un appareil du Wi-Fi les touche, c'est qu'il **scanne le réseau** : netmon
+  enregistre son **IP source**, l'affiche dans l'onglet **Analyse** et envoie une
+  alerte Telegram (`/detections` pour la liste).
+- **Limite honnête** : sans root, Android ne laisse pas capturer tout le trafic
+  (pas de `tcpdump`, ARP restreint). On détecte donc les scans qui touchent les
+  ports-leurres, avec l'**IP** mais pas toujours la MAC. Pour une capture complète,
+  il faut une app de type VPN-capture (ex. PcapDroid) ou un téléphone rooté.
 
 ## 🕵️ Dossiers enrichis
 
@@ -222,6 +240,7 @@ Cinq onglets simples :
 | `/api/analyze/ip?target=...` | GET | analyse IP/domaine : ports, services, HTTP, TLS, géoloc, whois |
 | `/api/analyze/mac?mac=...` | GET | analyse MAC : fabricant OUI, unicast/multicast, MAC aléatoire |
 | `/api/analyze/network` | GET | interfaces, passerelle, DNS, Wi-Fi, IP publique, voisins |
+| `/api/honeypot` | GET | scans adverses détectés par les ports-leurres |
 | `/api/health` | GET | état du daemon |
 | `/api/version` | GET | nom + version |
 | `/api/events` | GET | 50 dernières alertes IDS |

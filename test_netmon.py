@@ -328,5 +328,33 @@ class TestRobustesse(IsolateFiles):
                           ipaddress.ip_network(cidr, strict=False))
 
 
+    def test_scan_origin(self):
+        old = netmon.interface_addresses
+        netmon.interface_addresses = lambda: [
+            ("wlan0", "192.168.1.118", "192.168.1.0/24"),
+            ("rmnet_data0", "192.0.0.2", "192.0.0.0/27"),
+        ]
+        try:
+            o = netmon.scan_origin("192.168.1.0/24")
+            self.assertEqual(("wlan0", "192.168.1.118"),
+                             (o["interface"], o["source_ip"]))
+            self.assertEqual("", netmon.scan_origin("10.0.0.0/24")["interface"])
+        finally:
+            netmon.interface_addresses = old
+
+    def test_honeypot_append_et_load(self):
+        old = netmon.HONEYPOT_FILE
+        netmon.HONEYPOT_FILE = Path(self.tmp.name) / "hp.jsonl"
+        try:
+            for i in range(3):
+                netmon.append_honeypot({"ts": f"t{i}", "ip": f"192.168.1.{i}",
+                                        "port": 9999, "preview": ""})
+            events = netmon.load_honeypot(10)
+            self.assertEqual(3, len(events))
+            self.assertEqual("192.168.1.2", events[0]["ip"])  # plus récent d'abord
+        finally:
+            netmon.HONEYPOT_FILE = old
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

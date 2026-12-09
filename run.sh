@@ -6,6 +6,13 @@
 
 cd "$(dirname "$0")" || exit 1
 
+# Un seul superviseur à la fois (le verrou n'est pas hérité par l'enfant).
+exec 9>".run.lock"
+if ! flock -n 9; then
+    echo "[superviseur] déjà actif — abandon" >> "netmon.log"
+    exit 0
+fi
+
 LOG="netmon.log"
 MAX_BYTES=$((2 * 1024 * 1024))   # 2 Mo
 
@@ -22,7 +29,7 @@ echo "[superviseur] démarrage $(date '+%Y-%m-%d %H:%M:%S')" >> "$LOG"
 
 while true; do
     rotate_log
-    python3 -u netmon.py --bot --web >> "$LOG" 2>&1
+    python3 -u netmon.py --bot --web >> "$LOG" 2>&1 9>&-
     code=$?
     echo "[superviseur] netmon arrêté (code $code) — redémarrage dans 5 s ($(date '+%H:%M:%S'))" >> "$LOG"
     sleep 5

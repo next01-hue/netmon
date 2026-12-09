@@ -29,6 +29,11 @@
     "args": ["-sV", "--top-ports", "100"],
     "timeout_sec": 120
   },
+  "honeypot": {
+    "enabled": true,
+    "ports": [2323, 4444, 9999, 12345],
+    "alert": true
+  },
   "web": {
     "port": 8080,
     "bind": "0.0.0.0",
