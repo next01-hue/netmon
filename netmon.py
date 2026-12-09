@@ -207,8 +207,9 @@ def detect_subnets():
     """
     subnets = []
     try:
+        # `ip -o addr show` est la syntaxe portable (et fonctionne sous Termux).
         out = subprocess.run(
-            ["ip", "-o", "-f", "addr", "show"],
+            ["ip", "-o", "addr", "show"],
             capture_output=True, text=True, timeout=10,
         ).stdout
         for line in out.splitlines():
@@ -222,6 +223,8 @@ def detect_subnets():
                 net = ipaddress.ip_network(addr, strict=False)
             except ValueError:
                 continue
+            if net.is_loopback or net.is_link_local:
+                continue
             if str(net) not in subnets:
                 subnets.append(str(net))
     except Exception:
@@ -229,21 +232,49 @@ def detect_subnets():
     return subnets or ["192.168.1.0/24"]
 
 
+def local_ipv4_addresses():
+    """IPs IPv4 de cet appareil (pour ne pas se compter soi-même comme intrus)."""
+    addrs = {"127.0.0.1"}
+    try:
+        out = subprocess.run(
+            ["ip", "-o", "addr", "show"], capture_output=True, text=True, timeout=10
+        ).stdout
+        for line in out.splitlines():
+            f = line.split()
+            if len(f) >= 4 and f[2] == "inet":
+                addrs.add(f[3].split("/")[0])
+    except Exception:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            addrs.add(info[4][0])
+    except Exception:
+        pass
+    return addrs
+
+
 def networks_to_scan(config):
-    """Réseaux à surveiller : override `networks`, sinon `network`, sinon auto-détection."""
-    nets = []
-    raw = config.get("networks") or (
-        [config.get("network")] if config.get("network") else []
-    )
+    """Réseaux à surveiller : `networks` explicite, sinon auto-détection.
+
+    La détection automatique est prioritaire sur `network` : sinon, en changeant
+    de Wi-Fi (ou en passant sur la 4G), on continuerait à scanner une ancienne
+    plage (ex. 192.168.1.0/24) sans route → 0 appareil.
+    """
+    raw = config.get("networks") or []
     if isinstance(raw, str):
         raw = [raw]
-    for n in raw or []:
+    nets = []
+    for n in raw:
         n = str(n).strip()
         if n and n not in nets:
             nets.append(n)
-    if not nets:
-        nets = detect_subnets()
-    return nets
+    if nets:
+        return nets
+    detected = detect_subnets()
+    # Si l'auto-détection n'a rien trouvé de fiable, on garde la valeur configurée.
+    if detected == ["192.168.1.0/24"] and config.get("network"):
+        return [config["network"]]
+    return detected
 
 
 def parse_nmap(output):
@@ -282,7 +313,23 @@ def scan_network(network):
         text=True,
         timeout=180,
     )
-    return parse_nmap(result.stdout)
+    hosts = parse_nmap(result.stdout)
+    combined = (result.stdout or "") + (result.stderr or "")
+    # Sur Android/PRoot, nmap ne peut parfois pas lire la table de routage
+    # (permission refusée) : il abandonne avec « failed to determine route ».
+    # Le mode --unprivileged utilise des connexions TCP classiques et fonctionne.
+    if not hosts and ("failed to determine route" in combined.lower()
+                      or "quitting" in combined.lower()):
+        print("[i] nmap restreint détecté — nouvelle tentative en mode non privilégié.")
+        try:
+            result = subprocess.run(
+                [nmap, "--unprivileged", "-sn", network],
+                capture_output=True, text=True, timeout=180,
+            )
+            hosts = parse_nmap(result.stdout)
+        except Exception as exc:
+            print(f"[!] Scan non privilégié échoué : {exc}")
+    return hosts
 
 
 # ---------------------------------------------------------------- ports
@@ -955,6 +1002,9 @@ def _scan_once(config, baseline, network):
     """Scan d'un réseau donné → {mac: {"ip":..., "vendor":...}}."""
     print(f"[*] Scan de {network} ...")
     current = scan_network(network)
+    own = local_ipv4_addresses()
+    current = {mac: info for mac, info in current.items()
+               if info.get("ip") not in own}
     print(f"[*] {len(current)} appareil(s) en ligne.")
 
     new_devices, vanished = compare(baseline, current, config.get("notify_vanished", False))
@@ -1280,6 +1330,7 @@ def bot_respond(config, chat_id, text):
         send_telegram(config, (
             "🤖 <b>netmon — commandes</b>\n"
             "/status — dernier scan (heure, nb en ligne)\n"
+            "/diag — diagnostic réseau (Wi-Fi, IP, cibles du scan)\n"
             "/scan — lancer un scan immédiatement\n"
             "/devices — appareils connus\n"
             "/name <ip> <nom> — renommer un appareil (ex : /name 192.168.1.42 TV salon)\n"
@@ -1302,6 +1353,17 @@ def bot_respond(config, chat_id, text):
             ))
         else:
             send_telegram(config, "⏳ Aucun scan effectué — attends le premier scan.")
+    elif cmd == "/diag":
+        d = network_diagnostics(config)
+        w = d.get("wifi") or {}
+        send_telegram(config, (
+            "🛰️ <b>Diagnostic réseau</b>\n"
+            f"🎯 Cibles du scan : {html.escape(', '.join(d.get('targets') or []) or '—')}\n"
+            f"📍 IP locale : {html.escape(', '.join(d.get('local_ips') or []) or '—')}\n"
+            f"📶 Wi-Fi : {html.escape(str(w.get('ssid') or '—'))} "
+            f"({html.escape(str(w.get('state') or 'inconnu'))})\n"
+            f"🧭 nmap : {'OK' if d.get('nmap') else 'absent'}"
+        ))
     elif cmd == "/scan":
         send_telegram(config, "⏳ Scan en cours...")
         run_scan(config, load_baseline())
@@ -1512,7 +1574,9 @@ def run_bot(config):
 
 def local_ips():
     """IPs où le dashboard est joignable (pour l'affichage de l'URL)."""
-    ips = []
+    ips = sorted(ip for ip in local_ipv4_addresses() if ip != "127.0.0.1")
+    if ips:
+        return ips
     try:
         hostname = socket.gethostname()
         for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
@@ -1522,6 +1586,45 @@ def local_ips():
     except Exception:
         pass
     return ips
+
+
+_DIAG_CACHE = {"ts": 0.0, "wifi": {}}
+
+
+def wifi_status():
+    """État Wi-Fi Android via Termux:API (mis en cache 30 s)."""
+    now = time.time()
+    if now - _DIAG_CACHE["ts"] < 30:
+        return _DIAG_CACHE["wifi"]
+    wifi = {}
+    exe = shutil.which("termux-wifi-connectioninfo")
+    if exe:
+        try:
+            out = subprocess.run([exe], capture_output=True, text=True, timeout=8).stdout
+            raw = json.loads(out or "{}")
+            wifi = {
+                "ssid": raw.get("ssid") or "",
+                "ip": raw.get("ip") or "",
+                "state": raw.get("supplicant_state") or "",
+                "connected": bool(raw.get("ip") and raw.get("ip") != "0.0.0.0"
+                                  and raw.get("supplicant_state") == "COMPLETED"),
+            }
+        except Exception as exc:
+            wifi = {"error": str(exc)}
+    _DIAG_CACHE.update(ts=now, wifi=wifi)
+    return wifi
+
+
+def network_diagnostics(config):
+    """Photo de l'environnement réseau : interfaces, cibles, Wi-Fi, nmap."""
+    return {
+        "ok": True,
+        "local_ips": local_ips(),
+        "subnets": detect_subnets(),
+        "targets": networks_to_scan(config),
+        "wifi": wifi_status(),
+        "nmap": shutil.which("nmap") or "",
+    }
 
 
 PAGE = """<!doctype html>
@@ -1634,6 +1737,12 @@ PAGE = """<!doctype html>
   }
   .tab:hover { color:#0f172a; background:rgba(255,255,255,.7); }
   .tab.active { color:var(--blue-dark); background:#fff; box-shadow:0 1px 3px rgba(15,23,42,.12); }
+  .net-hint {
+    margin:0 0 16px; padding:11px 14px; border-radius:11px; font-size:12px; line-height:1.5;
+    color:#92400e; background:#fffbeb; border:1px solid #fde68a;
+  }
+  .net-hint b { color:#78350f; }
+  .net-hint code { background:#fef3c7; color:#92400e; }
 
   /* ---------- panels ---------- */
   .panel {
@@ -1848,6 +1957,8 @@ PAGE = """<!doctype html>
     <button class="tab" data-tab="devices" type="button">🕵️ Appareils</button>
     <button class="tab" data-tab="activity" type="button">📈 Activité</button>
   </nav>
+
+  <div id="netHint" class="net-hint" hidden></div>
 
   <section class="panel" id="socPanel" data-tab="overview">
     <div class="panel-head">
@@ -2337,6 +2448,28 @@ function switchTab(name) {
 document.querySelectorAll('.tab').forEach(b => { b.addEventListener('click', () => switchTab(b.dataset.tab)); });
 switchTab((() => { try { return localStorage.getItem("netmon-tab") || "overview"; } catch { return "overview"; } })());
 
+async function loadDiagnostics() {
+  const el = $("netHint");
+  if (!el) return;
+  try {
+    const res = await fetch("/api/diagnostics", { cache: "no-store" });
+    const d = await res.json();
+    const hist = state.history || [];
+    const last = hist[hist.length - 1];
+    const online = last ? (last.online || 0) : 0;
+    if (online > 0) { el.hidden = true; return; }
+    const wifi = d.wifi || {};
+    const targets = (d.targets || []).join(", ") || "—";
+    const ips = (d.local_ips || []).join(", ") || "—";
+    if (wifi && wifi.state && !wifi.connected) {
+      el.innerHTML = `⚠️ <b>Aucun appareil détecté.</b> Le téléphone n'est pas connecté au Wi-Fi (état : <code>${esc(wifi.state)}</code>, IP : <code>${esc(ips)}</code>). Les appareils de la maison ne sont visibles que si le téléphone est sur le <b>même Wi-Fi</b>.`;
+    } else {
+      el.innerHTML = `⚠️ <b>Aucun appareil détecté sur ${esc(targets)}.</b> Vérifie que le téléphone est bien sur le même réseau que tes appareils. Wi-Fi : <code>${esc(wifi.ssid || "inconnu")}</code> · IP : <code>${esc(ips)}</code>.`;
+    }
+    el.hidden = false;
+  } catch (e) { /* diagnostic facultatif */ }
+}
+
 async function loadState() {
   try {
     const [stateRes, healthRes] = await Promise.all([
@@ -2347,6 +2480,7 @@ async function loadState() {
     state = data || { devices: {}, history: [] };
     if (healthRes.ok) window._health = await healthRes.json();
     renderAll();
+    loadDiagnostics();
   } catch (e) {
     console.error(e);
   }
@@ -2639,6 +2773,14 @@ class WebHandler(BaseHTTPRequestHandler):
             body = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/manifest+json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/api/diagnostics":
+            body = json.dumps(
+                network_diagnostics(load_config()), ensure_ascii=False
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()
             self.wfile.write(body)
         elif path == "/api/state":

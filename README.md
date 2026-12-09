@@ -127,6 +127,7 @@ curl -s http://127.0.0.1:8080/api/health
 |---|---|
 | `/help` | liste des commandes |
 | `/status` | heure du dernier scan + nombre d'appareils en ligne |
+| `/diag` | diagnostic réseau : Wi-Fi, IP locale, cibles réellement scannées |
 | `/scan` | déclenche un scan immédiat (+ alertes habituelles) |
 | `/devices` | liste des appareils connus (baseline) + leurs alias |
 | `/name <ip> <nom>` | renomme un appareil (ex : `/name 192.168.1.42 TV salon`) |
@@ -199,6 +200,7 @@ Trois onglets simples :
 |---|---|---|
 | `/` | GET | dashboard |
 | `/api/state` | GET | appareils + historique |
+| `/api/diagnostics` | GET | interfaces, Wi-Fi, cibles du scan, présence de nmap |
 | `/api/health` | GET | état du daemon |
 | `/api/version` | GET | nom + version |
 | `/api/events` | GET | 50 dernières alertes IDS |
@@ -212,13 +214,29 @@ Trois onglets simples :
 
 Si `web.token` est configuré, ajoute `?token=<token>` à chaque URL.
 
+## 🩺 « Aucun appareil en ligne » — que vérifier ?
+
+1. **Le téléphone doit être sur le même Wi‑Fi que les appareils.** En 4G/LTE, il est
+   sur le réseau de l'opérateur (ex. `192.0.0.0/27`) et **ne peut pas voir** les
+   appareils de la maison (`192.168.1.x`).
+2. Ouvre `/api/diagnostics` ou envoie `/diag` au bot : tu y vois le Wi‑Fi, l'IP locale
+   et les plages réellement scannées.
+3. Vérifie que `nmap` est installé (`pkg install nmap`) et que le téléphone n'est pas
+   en mode économie d'énergie extrême.
+4. Dans le dashboard, un bandeau d'avertissement s'affiche automatiquement quand
+   aucun appareil n'est détecté, avec l'état Wi‑Fi et la cible du scan.
+
+> ℹ️ netmon privilégie désormais les réseaux **réellement détectés** sur le téléphone.
+> Si tu changes de Wi‑Fi (autre box, autre plage), il suit automatiquement, sans
+> modifier `config.json`.
+
 ## 🧪 Tests
 
 ```bash
 python3 test_netmon.py
 ```
 
-Les tests sont **100 % offline** (30 tests) : TTL/OS, classification, OUI, export,
+Les tests sont **100 % offline** (33 tests) : TTL/OS, classification, OUI, export,
 détections IDS, robustesse des fichiers et fusion de configuration.
 
 ## ⏰ Lancer au démarrage (Termux:Boot)
