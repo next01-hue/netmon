@@ -2641,6 +2641,8 @@ PAGE = """<!doctype html>
     color:var(--text); font-size:12.5px; outline:none; transition:border-color .16s, box-shadow .16s, background .16s;
   }
   .toolbar input[type="search"] { min-width:250px; }
+  .toolbar label.switch { display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:600; color:#475569; cursor:pointer; user-select:none; padding:7px 10px; border:1px solid var(--line); border-radius:10px; background:#f8fafc; }
+  .toolbar label.switch input { accent-color:var(--blue); margin:0; }
   .toolbar input:focus, .toolbar select:focus { background:#fff; border-color:#93c5fd; box-shadow:0 0 0 3px rgba(37,99,235,.12); }
   .btn {
     display:inline-flex; align-items:center; justify-content:center; gap:6px;
@@ -2878,13 +2880,14 @@ PAGE = """<!doctype html>
     <div class="panel-head">
       <div>
         <p class="eyebrow">RÉSEAU</p>
-        <h2>📱 Appareils connus</h2>
+        <h2>📱 Appareils du réseau</h2>
       </div>
       <div class="toolbar">
         <input id="search" type="search" placeholder="Rechercher (IP, nom, MAC, vendor…)">
         <select id="typeFilter">
           <option value="">Tous les types</option>
         </select>
+        <label class="switch"><input type="checkbox" id="onlineOnly" checked> En ligne seulement</label>
         <button id="addDeviceBtn" class="btn primary" type="button">+ Ajouter un appareil</button>
       </div>
     </div>
@@ -3047,7 +3050,13 @@ function renderDevices() {
   if (!wrap) return;
   const q = $("search")?.value || "";
   const type = $("typeFilter")?.value || "";
-  let entries = Object.entries(state.devices || {}).filter(([mac, d]) => matches(d, q, type));
+  const last = (state.history || [])[0];
+  const onlineIps = new Set(last?.online_ips || []);
+  const onlineOnly = $("onlineOnly")?.checked;
+  let entries = Object.entries(state.devices || {}).filter(([mac, d]) => {
+    if (onlineOnly && last && !onlineIps.has(d.ip)) return false;
+    return matches(d, q, type);
+  });
   // sort
   const key = window._sortKey || "ip";
   const dir = window._sortDir || 1;
@@ -3066,7 +3075,10 @@ function renderDevices() {
     types.forEach(ty => { const o = document.createElement("option"); o.value = ty; o.textContent = ty; sel.appendChild(o); });
   }
 
-  if (!entries.length) { wrap.innerHTML = `<div class="empty">Aucun appareil correspondant.</div>`; return; }
+  if (!entries.length) {
+    wrap.innerHTML = `<div class="empty">${onlineOnly && last ? "Aucun appareil en ligne au dernier scan." : "Aucun appareil correspondant."}</div>`;
+    return;
+  }
 
   const riskOf = (d) => {
     const ports = (d.ports || []).map(p => parseInt(String(p).split("/")[0], 10)).filter(n => !isNaN(n));
@@ -3542,6 +3554,7 @@ async function loadState() {
 
 $("search")?.addEventListener("input", renderDevices);
 $("typeFilter")?.addEventListener("change", renderDevices);
+$("onlineOnly")?.addEventListener("change", renderDevices);
 $("refreshBtn")?.addEventListener("click", loadState);
 
 $("scanBtn")?.addEventListener("click", async () => {

@@ -190,7 +190,7 @@ Quatre onglets simples :
 | Onglet | Contenu |
 |---|---|
 | 📡 **Vue d'ensemble** | stats clés, équipe SOC, niveau de menace, événements, plan d'action |
-| 🕵️ **Appareils** | liste complète (recherche, filtre, ajout), détail, édition, **suppression** |
+| 🕵️ **Appareils** | liste complète (recherche, filtre, ajout), détail, édition, **suppression** — filtre **« En ligne seulement »** actif par défaut pour n'afficher que les appareils actuellement connectés |
 | 📈 **Activité** | graphique de présence, historique des scans, exports CSV/JSON |
 | 🔬 **Analyse** | analyse d'une IP/domaine, d'une MAC, ou vue complète du réseau |
 
