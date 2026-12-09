@@ -185,7 +185,7 @@ Chaque appareil obtient un vrai dossier d'identité dans `devices.json` :
 
 ## 📊 Dashboard web
 
-Quatre onglets simples :
+Cinq onglets simples :
 
 | Onglet | Contenu |
 |---|---|
@@ -193,6 +193,7 @@ Quatre onglets simples :
 | 🕵️ **Appareils** | liste complète (recherche, filtre, ajout), détail, édition, **suppression** — filtre **« En ligne seulement »** actif par défaut pour n'afficher que les appareils actuellement connectés |
 | 📈 **Activité** | graphique de présence, historique des scans, exports CSV/JSON |
 | 🔬 **Analyse** | analyse d'une IP/domaine, d'une MAC, ou vue complète du réseau |
+| 📖 **Ports** | guide clair de 34 ports : service, utilité, niveau de risque et conseil |
 
 ### 🔬 Outils d'analyse
 

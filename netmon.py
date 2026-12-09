@@ -2774,15 +2774,21 @@ PAGE = """<!doctype html>
   .form-grid .full { grid-column:1/-1; }
 
   /* ---------- ports ---------- */
-  .port-guide { display:grid; gap:5px; }
-  .port-guide-row { display:grid; grid-template-columns:52px 96px 96px 1fr; gap:8px; align-items:center; padding:7px 10px; border:1px solid #eef2f7; border-radius:9px; background:#f8fafc; font-size:11.5px; }
+  .port-guide { display:flex; flex-direction:column; gap:5px; }
+  .port-guide-row { display:grid; grid-template-columns:64px 120px 1.25fr 96px 1.45fr; gap:10px; align-items:start; padding:8px 11px; border:1px solid #eef2f7; border-radius:9px; background:#f8fafc; font-size:11.5px; line-height:1.45; }
+  .port-guide-head { background:transparent; border:0; padding:0 11px 2px; color:#94a3b8; font-size:9px; text-transform:uppercase; letter-spacing:.8px; font-weight:800; }
+  .port-group-title { margin:20px 0 6px; font-size:12.5px; font-weight:800; color:#0b1220; }
+  .port-group-title:first-of-type { margin-top:8px; }
   .port-num { font-family:ui-monospace, monospace; font-weight:700; color:var(--blue-dark); }
   .port-name { color:#0b1220; font-weight:700; }
   .port-risk { font-size:9px; font-weight:800; padding:2px 7px; border-radius:999px; white-space:nowrap; text-align:center; }
   .port-risk.high { color:#fff; background:var(--red); }
   .port-risk.med { color:#78350f; background:#fde68a; }
   .port-risk.low { color:#065f46; background:#a7f3d0; }
-  .port-desc { color:var(--muted); }
+  .port-desc { color:#334155; }
+  .port-advice { color:#64748b; }
+  .port-legend { display:flex; flex-wrap:wrap; gap:8px; margin:6px 0 10px; }
+  .port-legend span { display:inline-flex; align-items:center; gap:6px; font-size:11px; color:#475569; }
   .modal-port { display:flex; align-items:center; gap:8px; padding:6px 9px; border:1px solid #eef2f7; border-radius:9px; background:#f8fafc; margin-bottom:5px; font-size:11px; }
   .modal-port .port-num { min-width:44px; }
   .modal-port .port-svc { flex:1; color:#334155; }
@@ -2810,9 +2816,10 @@ PAGE = """<!doctype html>
     .toolbar input[type="search"] { min-width:100%; }
     table { font-size:11px; }
     th, td { padding:.45rem .5rem; }
-    .port-guide-row { grid-template-columns:52px 1fr; }
-    .port-guide-row .port-name, .port-guide-row .port-risk { display:none; }
-    .port-guide-row .port-desc { grid-column:1/-1; }
+    .port-guide-row { grid-template-columns:56px 1fr auto; }
+    .port-guide-head { display:none; }
+    .port-guide-row .port-desc, .port-guide-row .port-advice { grid-column:1/-1; }
+    .port-guide-row .port-advice::before { content:"👉 "; }
   }
 
 </style>
@@ -2841,6 +2848,7 @@ PAGE = """<!doctype html>
     <button class="tab" data-tab="devices" type="button">🕵️ Appareils</button>
     <button class="tab" data-tab="activity" type="button">📈 Activité</button>
     <button class="tab" data-tab="analysis" type="button">🔬 Analyse</button>
+    <button class="tab" data-tab="ports" type="button">📖 Ports</button>
   </nav>
 
   <div id="netHint" class="net-hint" hidden></div>
@@ -2896,29 +2904,86 @@ PAGE = """<!doctype html>
     <div id="devicesWrap"></div>
   </section>
 
-  <section class="panel" data-tab="devices">
+  <section class="panel" data-tab="ports">
     <div class="panel-head">
       <div>
         <p class="eyebrow">GUIDE</p>
-        <h2>📖 Ports ouverts — que risquent-ils ?</h2>
+        <h2>📖 Ports réseau — à quoi ils servent et les risques</h2>
       </div>
+      <span class="badge type">34 ports expliqués</span>
     </div>
-    <p class="muted" style="margin-bottom:8px">Un port ouvert = une porte d'entrée sur l'appareil. Plus il y en a, plus la surface d'attaque est grande. Vérifie régulièrement.</p>
+    <p class="muted" style="margin-bottom:8px">Un port ouvert est une porte d'entrée sur un appareil. Ce n'est pas forcément une faille : tout dépend du service et de sa protection. Plus il y en a, plus la surface d'attaque est grande.</p>
+    <div class="port-legend">
+      <span><span class="port-risk low">🟢 Faible</span> usage normal</span>
+      <span><span class="port-risk med">🟡 Moyen</span> à surveiller / protéger</span>
+      <span><span class="port-risk high">⚠️ Élevé</span> à fermer si inutile</span>
+    </div>
+
+    <h3 class="port-group-title">🔓 Accès à distance</h3>
     <div class="port-guide">
-      <div class="port-guide-row"><span class="port-num">21</span><span class="port-name">FTP</span><span class="port-risk high">⚠️ Élevé</span><span class="port-desc">Transfert de fichiers non chiffré — éviter, remplacer par SFTP/SCP</span></div>
-      <div class="port-guide-row"><span class="port-num">22</span><span class="port-name">SSH</span><span class="port-risk med">🟡 Moyen</span><span class="port-desc">Accès à distance — OK si mot de passe fort + clé, sinon risque</span></div>
-      <div class="port-guide-row"><span class="port-num">23</span><span class="port-name">Telnet</span><span class="port-risk high">⚠️ Élevé</span><span class="port-desc">Accès non chiffré — à désactiver immédiatement</span></div>
-      <div class="port-guide-row"><span class="port-num">80</span><span class="port-name">HTTP</span><span class="port-risk low">🟢 Faible</span><span class="port-desc">Web non chiffré — normal pour une box, éviter pour l'admin</span></div>
-      <div class="port-guide-row"><span class="port-num">443</span><span class="port-name">HTTPS</span><span class="port-risk low">🟢 Faible</span><span class="port-desc">Web chiffré — normal et recommandé</span></div>
-      <div class="port-guide-row"><span class="port-num">445</span><span class="port-name">SMB</span><span class="port-risk high">⚠️ Élevé</span><span class="port-desc">Partage Windows — cible fréquente (WannaCry), à fermer si inutile</span></div>
-      <div class="port-guide-row"><span class="port-num">3306</span><span class="port-name">MySQL</span><span class="port-risk high">⚠️ Élevé</span><span class="port-desc">Base de données exposée — ne devrait pas être sur le réseau</span></div>
-      <div class="port-guide-row"><span class="port-num">3389</span><span class="port-name">RDP</span><span class="port-risk high">⚠️ Élevé</span><span class="port-desc">Bureau à distance Windows — cible #1 des ransomwares</span></div>
-      <div class="port-guide-row"><span class="port-num">5432</span><span class="port-name">PostgreSQL</span><span class="port-risk high">⚠️ Élevé</span><span class="port-desc">Base de données exposée — à fermer</span></div>
-      <div class="port-guide-row"><span class="port-num">5900</span><span class="port-name">VNC</span><span class="port-risk high">⚠️ Élevé</span><span class="port-desc">Contrôle à distance — souvent sans mot de passe</span></div>
-      <div class="port-guide-row"><span class="port-num">8080</span><span class="port-name">HTTP alt.</span><span class="port-risk med">🟡 Moyen</span><span class="port-desc">Interface d'admin de box/routeur — à protéger</span></div>
-      <div class="port-guide-row"><span class="port-num">8443</span><span class="port-name">HTTPS alt.</span><span class="port-risk med">🟡 Moyen</span><span class="port-desc">Interface d'admin chiffrée — normal pour une box</span></div>
+      <div class="port-guide-row port-guide-head"><span>Port</span><span>Service</span><span>À quoi ça sert</span><span>Risque</span><span>Conseil</span></div>
+      <div class="port-guide-row"><span class="port-num">22</span><span class="port-name">SSH</span><span class="port-desc">Prendre la main sur un PC ou un serveur en ligne de commande.</span><span class="port-risk med">🟡 Moyen</span><span class="port-advice">Mot de passe fort + clé SSH ; ne jamais l'exposer sur Internet.</span></div>
+      <div class="port-guide-row"><span class="port-num">23</span><span class="port-name">Telnet</span><span class="port-desc">Comme SSH, mais sans aucun chiffrement.</span><span class="port-risk high">⚠️ Élevé</span><span class="port-advice">À désactiver : les identifiants circulent en clair.</span></div>
+      <div class="port-guide-row"><span class="port-num">3389</span><span class="port-name">RDP</span><span class="port-desc">Bureau Windows complet à distance (écran, clavier, souris).</span><span class="port-risk high">⚠️ Élevé</span><span class="port-advice">Cible n°1 des ransomwares ; ne pas exposer hors du LAN.</span></div>
+      <div class="port-guide-row"><span class="port-num">5900</span><span class="port-name">VNC</span><span class="port-desc">Contrôle graphique d'un écran à distance.</span><span class="port-risk high">⚠️ Élevé</span><span class="port-advice">Souvent sans mot de passe ; à éviter ou protéger par tunnel.</span></div>
+      <div class="port-guide-row"><span class="port-num">135</span><span class="port-name">RPC</span><span class="port-desc">Communication interne entre services Windows.</span><span class="port-risk high">⚠️ Élevé</span><span class="port-advice">Ne doit pas être visible depuis le réseau.</span></div>
     </div>
-    <p class="muted" style="margin-top:8px">🟢 Faible = normal · 🟡 Moyen = à surveiller · ⚠️ Élevé = à fermer si inutile</p>
+
+    <h3 class="port-group-title">🌐 Web & administration</h3>
+    <div class="port-guide">
+      <div class="port-guide-row port-guide-head"><span>Port</span><span>Service</span><span>À quoi ça sert</span><span>Risque</span><span>Conseil</span></div>
+      <div class="port-guide-row"><span class="port-num">80</span><span class="port-name">HTTP</span><span class="port-desc">Sites web et pages d'administration non chiffrés.</span><span class="port-risk low">🟢 Faible</span><span class="port-advice">Normal pour une box ; éviter d'y saisir un mot de passe.</span></div>
+      <div class="port-guide-row"><span class="port-num">443</span><span class="port-name">HTTPS</span><span class="port-desc">Sites web chiffrés (le cadenas du navigateur).</span><span class="port-risk low">🟢 Faible</span><span class="port-advice">Recommandé : trafic chiffré et authentifié.</span></div>
+      <div class="port-guide-row"><span class="port-num">8080</span><span class="port-name">HTTP alt.</span><span class="port-desc">Interface d'admin, proxy ou application web secondaire.</span><span class="port-risk med">🟡 Moyen</span><span class="port-advice">Vérifie qu'elle n'est pas accessible sans mot de passe.</span></div>
+      <div class="port-guide-row"><span class="port-num">8443</span><span class="port-name">HTTPS alt.</span><span class="port-desc">Interface d'administration chiffrée.</span><span class="port-risk med">🟡 Moyen</span><span class="port-advice">Normal sur une box/routeur ; mot de passe robuste.</span></div>
+      <div class="port-guide-row"><span class="port-num">8008</span><span class="port-name">Google Cast</span><span class="port-desc">Diffusion vers Chromecast / TV.</span><span class="port-risk low">🟢 Faible</span><span class="port-advice">Normal pour un appareil de streaming.</span></div>
+      <div class="port-guide-row"><span class="port-num">8009</span><span class="port-name">Cast / AJP</span><span class="port-desc">Canal de contrôle Chromecast ou connecteur AJP.</span><span class="port-risk low">🟢 Faible</span><span class="port-advice">Normal pour un Chromecast ; sinon à vérifier.</span></div>
+    </div>
+
+    <h3 class="port-group-title">📁 Partage de fichiers</h3>
+    <div class="port-guide">
+      <div class="port-guide-row port-guide-head"><span>Port</span><span>Service</span><span>À quoi ça sert</span><span>Risque</span><span>Conseil</span></div>
+      <div class="port-guide-row"><span class="port-num">21</span><span class="port-name">FTP</span><span class="port-desc">Transfert de fichiers sans chiffrement.</span><span class="port-risk high">⚠️ Élevé</span><span class="port-advice">Remplacer par SFTP ou SCP.</span></div>
+      <div class="port-guide-row"><span class="port-num">445</span><span class="port-name">SMB</span><span class="port-desc">Partage de fichiers et d'imprimantes Windows.</span><span class="port-risk high">⚠️ Élevé</span><span class="port-advice">Cible de WannaCry ; fermer si inutile.</span></div>
+      <div class="port-guide-row"><span class="port-num">139</span><span class="port-name">NetBIOS</span><span class="port-desc">Ancien partage Windows, très bavard sur le réseau.</span><span class="port-risk high">⚠️ Élevé</span><span class="port-advice">Désactiver si tu n'en as pas besoin.</span></div>
+      <div class="port-guide-row"><span class="port-num">548</span><span class="port-name">AFP</span><span class="port-desc">Partage de fichiers Apple (Mac, NAS).</span><span class="port-risk med">🟡 Moyen</span><span class="port-advice">Normal sur un réseau Apple ; limiter aux appareils connus.</span></div>
+    </div>
+
+    <h3 class="port-group-title">🗄️ Bases de données</h3>
+    <div class="port-guide">
+      <div class="port-guide-row port-guide-head"><span>Port</span><span>Service</span><span>À quoi ça sert</span><span>Risque</span><span>Conseil</span></div>
+      <div class="port-guide-row"><span class="port-num">1433</span><span class="port-name">MSSQL</span><span class="port-desc">Base de données Microsoft SQL Server.</span><span class="port-risk high">⚠️ Élevé</span><span class="port-advice">Accès local uniquement, jamais depuis le réseau.</span></div>
+      <div class="port-guide-row"><span class="port-num">3306</span><span class="port-name">MySQL</span><span class="port-desc">Base de données MySQL / MariaDB.</span><span class="port-risk high">⚠️ Élevé</span><span class="port-advice">Ne jamais exposer : données et identifiants en jeu.</span></div>
+      <div class="port-guide-row"><span class="port-num">5432</span><span class="port-name">PostgreSQL</span><span class="port-desc">Base de données PostgreSQL.</span><span class="port-risk high">⚠️ Élevé</span><span class="port-advice">Accès local uniquement.</span></div>
+      <div class="port-guide-row"><span class="port-num">6379</span><span class="port-name">Redis</span><span class="port-desc">Cache et mémoire clé-valeur, souvent sans mot de passe.</span><span class="port-risk high">⚠️ Élevé</span><span class="port-advice">Souvent exploité pour miner ou effacer des données.</span></div>
+      <div class="port-guide-row"><span class="port-num">27017</span><span class="port-name">MongoDB</span><span class="port-desc">Base de données NoSQL.</span><span class="port-risk high">⚠️ Élevé</span><span class="port-advice">Accès local uniquement ; vérifier l'authentification.</span></div>
+    </div>
+
+    <h3 class="port-group-title">✉️ Messagerie</h3>
+    <div class="port-guide">
+      <div class="port-guide-row port-guide-head"><span>Port</span><span>Service</span><span>À quoi ça sert</span><span>Risque</span><span>Conseil</span></div>
+      <div class="port-guide-row"><span class="port-num">25</span><span class="port-name">SMTP</span><span class="port-desc">Envoi d'e-mails entre serveurs.</span><span class="port-risk med">🟡 Moyen</span><span class="port-advice">Normal chez un fournisseur ; suspect sur un simple PC.</span></div>
+      <div class="port-guide-row"><span class="port-num">110</span><span class="port-name">POP3</span><span class="port-desc">Réception d'e-mails non chiffrée.</span><span class="port-risk med">🟡 Moyen</span><span class="port-advice">Préférer POP3S (995).</span></div>
+      <div class="port-guide-row"><span class="port-num">143</span><span class="port-name">IMAP</span><span class="port-desc">Réception d'e-mails non chiffrée.</span><span class="port-risk med">🟡 Moyen</span><span class="port-advice">Préférer IMAPS (993).</span></div>
+      <div class="port-guide-row"><span class="port-num">993</span><span class="port-name">IMAPS</span><span class="port-desc">Réception d'e-mails chiffrée.</span><span class="port-risk low">🟢 Faible</span><span class="port-advice">Recommandé.</span></div>
+      <div class="port-guide-row"><span class="port-num">995</span><span class="port-name">POP3S</span><span class="port-desc">Réception d'e-mails chiffrée.</span><span class="port-risk low">🟢 Faible</span><span class="port-advice">Recommandé.</span></div>
+    </div>
+
+    <h3 class="port-group-title">🔎 Découverte, médias & objets connectés</h3>
+    <div class="port-guide">
+      <div class="port-guide-row port-guide-head"><span>Port</span><span>Service</span><span>À quoi ça sert</span><span>Risque</span><span>Conseil</span></div>
+      <div class="port-guide-row"><span class="port-num">53</span><span class="port-name">DNS</span><span class="port-desc">Traduit les noms de sites en adresses IP.</span><span class="port-risk med">🟡 Moyen</span><span class="port-advice">Normal ; un DNS inconnu peut détourner ta navigation.</span></div>
+      <div class="port-guide-row"><span class="port-num">1900</span><span class="port-name">SSDP / UPnP</span><span class="port-desc">Découverte automatique des appareils (TV, box, consoles).</span><span class="port-risk med">🟡 Moyen</span><span class="port-advice">UPnP peut ouvrir des ports tout seul ; à désactiver sur la box si inutile.</span></div>
+      <div class="port-guide-row"><span class="port-num">5353</span><span class="port-name">mDNS / Bonjour</span><span class="port-desc">Découverte des appareils Apple, Chromecast, imprimantes.</span><span class="port-risk low">🟢 Faible</span><span class="port-advice">Normal sur le réseau local.</span></div>
+      <div class="port-guide-row"><span class="port-num">631</span><span class="port-name">IPP</span><span class="port-desc">Impression via le réseau.</span><span class="port-risk med">🟡 Moyen</span><span class="port-advice">Normal sur une imprimante ; la protéger par mot de passe.</span></div>
+      <div class="port-guide-row"><span class="port-num">9100</span><span class="port-name">JetDirect</span><span class="port-desc">Impression brute envoyée directement à l'imprimante.</span><span class="port-risk med">🟡 Moyen</span><span class="port-advice">Imprimante exposée = impressions non contrôlées.</span></div>
+      <div class="port-guide-row"><span class="port-num">554</span><span class="port-name">RTSP</span><span class="port-desc">Flux vidéo d'une caméra de surveillance.</span><span class="port-risk high">⚠️ Élevé</span><span class="port-advice">Caméra visible = flux accessible ; mot de passe fort obligatoire.</span></div>
+      <div class="port-guide-row"><span class="port-num">1883</span><span class="port-name">MQTT</span><span class="port-desc">Messagerie des objets connectés (domotique).</span><span class="port-risk med">🟡 Moyen</span><span class="port-advice">Souvent sans authentification ; isoler les objets connectés.</span></div>
+      <div class="port-guide-row"><span class="port-num">32400</span><span class="port-name">Plex</span><span class="port-desc">Serveur multimédia Plex.</span><span class="port-risk med">🟡 Moyen</span><span class="port-advice">Vérifier les accès à distance et les partages.</span></div>
+      <div class="port-guide-row"><span class="port-num">62078</span><span class="port-name">iPhone / iPad</span><span class="port-desc">Synchronisation et services Apple.</span><span class="port-risk low">🟢 Faible</span><span class="port-advice">Normal pour un appareil Apple sur le LAN.</span></div>
+    </div>
+
+    <p class="muted" style="margin-top:14px">💡 Règle simple : un port ouvert sur le <b>Wi-Fi local</b> est moins grave que le même port <b>accessible depuis Internet</b>. En cas de doute, ferme le service ou change son mot de passe.</p>
   </section>
 
   <section class="panel" data-tab="activity">
