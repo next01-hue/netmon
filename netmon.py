@@ -2235,9 +2235,9 @@ def analyze_ip(target, deep=True, online=True):
         args = [
             "-Pn", "-sV", "--version-light", "-T4",
             "-p", COMMON_PORTS,
-            "--host-timeout", "90s",
+            "--host-timeout", "40s" if obj.is_global else "75s",
         ]
-        entries, os_guess = port_scan(ip, args, 120)
+        entries, os_guess = port_scan(ip, args, 70 if obj.is_global else 120)
         result["ports"] = [
             {"port": p, "service": s, "version": v} for p, s, v in entries
         ]
