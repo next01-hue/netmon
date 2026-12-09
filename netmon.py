@@ -199,15 +199,10 @@ def load_history(limit=200):
 # ---------------------------------------------------------------- scan
 
 
-def detect_subnets():
-    """Détection des sous-réseaux LAN actifs (WiFi, LTE/WWAN, Ethernet) via `ip addr`.
-
-    Permet de surveiller « peu importe le wifi ou la data mobile ».
-    Retombe sur 192.168.1.0/24 si rien ne peut être détecté.
-    """
-    subnets = []
+def interface_networks():
+    """[(interface, réseau IPv4)] détectés sur la machine."""
+    pairs = []
     try:
-        # `ip -o addr show` est la syntaxe portable (et fonctionne sous Termux).
         out = subprocess.run(
             ["ip", "-o", "addr", "show"],
             capture_output=True, text=True, timeout=10,
@@ -215,8 +210,8 @@ def detect_subnets():
         for line in out.splitlines():
             f = line.split()
             if len(f) < 4 or f[2] != "inet":
-                continue  # on ignore le IPv6
-            addr = f[3]
+                continue
+            iface, addr = f[1], f[3]
             if "/" not in addr:
                 continue
             try:
@@ -225,10 +220,22 @@ def detect_subnets():
                 continue
             if net.is_loopback or net.is_link_local:
                 continue
-            if str(net) not in subnets:
-                subnets.append(str(net))
+            if (iface, str(net)) not in pairs:
+                pairs.append((iface, str(net)))
     except Exception:
         pass
+    return pairs
+
+
+MOBILE_IFACE_PREFIXES = ("rmnet", "ccmni", "pdp", "wwan", "clat", "v4-")
+
+
+def detect_subnets():
+    """Détection de tous les sous-réseaux IPv4 actifs (WiFi, LTE, Ethernet)."""
+    subnets = []
+    for _iface, net in interface_networks():
+        if net not in subnets:
+            subnets.append(net)
     return subnets or ["192.168.1.0/24"]
 
 
@@ -256,9 +263,8 @@ def local_ipv4_addresses():
 def networks_to_scan(config):
     """Réseaux à surveiller : `networks` explicite, sinon auto-détection.
 
-    La détection automatique est prioritaire sur `network` : sinon, en changeant
-    de Wi-Fi (ou en passant sur la 4G), on continuerait à scanner une ancienne
-    plage (ex. 192.168.1.0/24) sans route → 0 appareil.
+    Priorité au réseau local (Wi-Fi/Ethernet) : scanner la 4G en même temps
+    n'a aucun intérêt et écrasait l'affichage avec « 0 appareil ».
     """
     raw = config.get("networks") or []
     if isinstance(raw, str):
@@ -270,8 +276,16 @@ def networks_to_scan(config):
             nets.append(n)
     if nets:
         return nets
+
+    pairs = interface_networks()
+    lan = [net for iface, net in pairs
+           if not iface.startswith(MOBILE_IFACE_PREFIXES)]
+    if lan:
+        return list(dict.fromkeys(lan))
+    mobile = [net for _iface, net in pairs]
+    if mobile:
+        return list(dict.fromkeys(mobile))
     detected = detect_subnets()
-    # Si l'auto-détection n'a rien trouvé de fiable, on garde la valeur configurée.
     if detected == ["192.168.1.0/24"] and config.get("network"):
         return [config["network"]]
     return detected
@@ -2247,7 +2261,7 @@ function renderHistory() {
   if (!wrap) return;
   const hist = state.history || [];
   if (!hist.length) { wrap.innerHTML = `<div class="empty">Aucun scan enregistré.</div>`; return; }
-  const rows = hist.slice().reverse().map(h => {
+  const rows = hist.slice(0, 200).map(h => {
     const news = (h.new || []).map(n => `
       <div style="margin-bottom:6px;padding:6px 8px;border:1px solid #22303f;border-radius:8px;background:#0e151e">
         <span class="badge new">${esc(n.ip)}</span> ${esc(n.vendor || "?")}
@@ -2308,7 +2322,7 @@ function renderChart() {
 function renderStats() {
   const devices = state.devices || {};
   const hist = state.history || [];
-  const last = hist[hist.length - 1];
+  const last = hist[0];  // l'API renvoie le plus récent en premier
   $("statDevices").textContent = Object.keys(devices).length;
   $("statOnline").textContent = last ? last.online : "—";
   $("statNew").textContent = last ? (last.new || []).length : "—";
@@ -2396,7 +2410,7 @@ openDevice = async function(mac) {
 
 
 function openStat(kind) {
-  const last = (state.history || []).slice(-1)[0];
+  const last = (state.history || [])[0];
   let title = "Détail";
   let body = "";
   if (kind === "devices") {
@@ -2421,13 +2435,13 @@ function openStat(kind) {
     title = "Historique des scans";
     const hist = state.history || [];
     body = hist.length
-      ? hist.slice().reverse().slice(0, 15).map(h => `<div class="kv"><span>${esc(h.ts)}</span><b>${h.online} en ligne · ${(h.new||[]).length} nouveau(x)</b></div>`).join("")
+      ? hist.slice(0, 15).map(h => `<div class="kv"><span>${esc(h.ts)}</span><b>${h.online} en ligne · ${(h.new||[]).length} nouveau(x)</b></div>`).join("")
       : `<div class="empty">Aucun scan enregistré.</div>`;
   } else if (kind === "threat") {
     title = "Niveau de menace — SOC";
-    const events = (state.history || []).slice(-10).flatMap(h => h.ids || []);
+    const events = (state.history || []).slice(0, 10).flatMap(h => h.ids || []);
     body = events.length
-      ? events.slice(-12).reverse().map(e => `<div class="kv"><span>${e.level === "CRIT" ? "🔴" : "🟠"} ${esc(e.level)}</span><b>${esc(e.msg)}</b></div>`).join("")
+      ? events.slice(0, 12).map(e => `<div class="kv"><span>${e.level === "CRIT" ? "🔴" : "🟠"} ${esc(e.level)}</span><b>${esc(e.msg)}</b></div>`).join("")
       : `<div class="empty">Aucun événement IDS — réseau calme. ✅</div>`;
   }
   $("modalTitle").textContent = title;
@@ -2455,7 +2469,7 @@ async function loadDiagnostics() {
     const res = await fetch("/api/diagnostics", { cache: "no-store" });
     const d = await res.json();
     const hist = state.history || [];
-    const last = hist[hist.length - 1];
+    const last = hist[0];
     const online = last ? (last.online || 0) : 0;
     if (online > 0) { el.hidden = true; return; }
     const wifi = d.wifi || {};
@@ -2513,7 +2527,7 @@ function renderSOC() {
   const events = $("socEvents");
   // threat level based on recent ids events
   const hist = state.history || [];
-  const recentEvents = hist.slice(-10).flatMap(h => (h.ids || []));
+  const recentEvents = hist.slice(0, 10).flatMap(h => (h.ids || []));
   const crit = recentEvents.filter(e => e.level === "CRIT").length;
   const warn = recentEvents.filter(e => e.level !== "CRIT").length;
   let level = "FAIBLE";
@@ -2525,7 +2539,7 @@ function renderSOC() {
   if (badge) { badge.textContent = level; badge.className = "badge " + (cls === "ok" ? "new" : "os"); }
   // status rows
   if (status) {
-    const last = hist[hist.length-1];
+    const last = hist[0];
     status.innerHTML = `
       <div class="soc-status-row"><span>Dernier scan</span><b>${esc(last ? last.ts : "—")}</b></div>
       <div class="soc-status-row"><span>Appareils en ligne</span><b>${last ? last.online : "—"}</b></div>
@@ -2539,7 +2553,7 @@ function renderSOC() {
     if (!recentEvents.length) {
       events.innerHTML = `<div class="empty">Aucun événement IDS — réseau calme. ✅</div>`;
     } else {
-      events.innerHTML = recentEvents.slice(-12).reverse().map(e => {
+      events.innerHTML = recentEvents.slice(0, 12).map(e => {
         const msg = String(e.msg || "");
         let advice = "Surveiller l'évolution.";
         if (/nouveau/i.test(msg)) advice = "Vérifier l'appareil (IP, vendor, ports). Si inconnu → bloquer sur la box.";
@@ -2561,7 +2575,7 @@ function renderSOC() {
     const acts = [];
     if (crit > 0) acts.push({ cls: "crit", text: "🔴 CRITIQUE : isole immédiatement l'appareil suspect (débranche / bloque le MAC sur la box), change le mot de passe Wi-Fi et de la box." });
     if (warn > 0) acts.push({ cls: "warn", text: "🟠 ATTENTION : vérifie les nouveaux appareils et les ports ouverts. Renomme les appareils connus pour les reconnaître." });
-    const last = (state.history || []).slice(-1)[0];
+    const last = (state.history || [])[0];
     if (last && (last.new || []).length) acts.push({ cls: "warn", text: "🟠 " + (last.new || []).length + " nouvel appareil détecté au dernier scan — confirme qu'il est légitime." });
     if (!acts.length) acts.push({ cls: "ok", text: "✅ Aucune menace détectée. Continue le monitoring automatique (scan toutes les 5 min)." });
     acts.push({ cls: "", text: "🔧 Bonnes pratiques : garde le firmware de la box à jour, utilise un mot de passe Wi-Fi fort (WPA3), désactive le WPS, vérifie régulièrement les appareils connus." });

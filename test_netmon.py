@@ -216,18 +216,19 @@ class TestReseau(unittest.TestCase):
         self.assertTrue(len(netmon.networks_to_scan({})) >= 1)
 
     def test_auto_prioritaire_sur_config(self):
-        old = netmon.detect_subnets
-        netmon.detect_subnets = lambda: ["10.1.2.0/24"]
+        old = netmon.interface_networks
+        netmon.interface_networks = lambda: [("wlan0", "10.1.2.0/24")]
         try:
             self.assertEqual(
                 ["10.1.2.0/24"],
                 netmon.networks_to_scan({"network": "192.168.1.0/24"}),
             )
         finally:
-            netmon.detect_subnets = old
+            netmon.interface_networks = old
 
     def test_config_utilisee_si_detection_vide(self):
-        old = netmon.detect_subnets
+        old_if, old_detect = netmon.interface_networks, netmon.detect_subnets
+        netmon.interface_networks = lambda: []
         netmon.detect_subnets = lambda: ["192.168.1.0/24"]
         try:
             self.assertEqual(
@@ -235,7 +236,18 @@ class TestReseau(unittest.TestCase):
                 netmon.networks_to_scan({"network": "10.0.0.0/24"}),
             )
         finally:
-            netmon.detect_subnets = old
+            netmon.interface_networks, netmon.detect_subnets = old_if, old_detect
+
+    def test_wifi_prioritaire_sur_lte(self):
+        old = netmon.interface_networks
+        netmon.interface_networks = lambda: [
+            ("wlan0", "192.168.1.0/24"),
+            ("rmnet_data0", "192.0.0.0/27"),
+        ]
+        try:
+            self.assertEqual(["192.168.1.0/24"], netmon.networks_to_scan({}))
+        finally:
+            netmon.interface_networks = old
 
     def test_ip_locales_contient_loopback(self):
         self.assertIn("127.0.0.1", netmon.local_ipv4_addresses())
