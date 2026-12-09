@@ -91,12 +91,35 @@ Sans aucun argument, l'aide s'affiche.
 
 ### Lancer le daemon en arrière-plan (Termux)
 
+**Option recommandée — superviseur avec redémarrage automatique :**
+
 ```bash
 cd ~/netmon
-nohup python3 netmon.py --bot --web >> netmon.log 2>&1 & disown
+setsid nohup ./run.sh >/dev/null 2>&1 & disown
 ```
 
+`run.sh` relance netmon automatiquement s'il s'arrête, active `termux-wake-lock`
+(empêche Android de geler le processus) et fait tourner `netmon.log` (max ~2 Mo).
+
+Sans superviseur :
+
+```bash
+cd ~/netmon
+nohup python3 -u netmon.py --bot --web >> netmon.log 2>&1 & disown
+```
+
+> 💡 `-u` force l'écriture immédiate des logs : en cas de crash, tu vois la vraie
+> dernière ligne au lieu d'un fichier vide.
+
 Dashboard : **http://127.0.0.1:8080** (ou `http://<IP-du-téléphone>:8080` sur le même Wi-Fi).
+
+En cas de souci :
+
+```bash
+tail -50 ~/netmon/netmon.log   # que s'est-il passé ?
+pgrep -af netmon.py            # le daemon tourne-t-il ?
+curl -s http://127.0.0.1:8080/api/health
+```
 
 ## 🤖 Contrôle à distance par Telegram (`--bot`)
 

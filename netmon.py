@@ -1489,12 +1489,22 @@ def run_bot(config):
     allowed_chat = str(config["telegram"]["chat_id"])
     print("[*] Bot Telegram lancé — envoie /help dans ton chat !")
     while True:
-        for chat_id, text in telegram_get_updates(config):
+        try:
+            updates = telegram_get_updates(config)
+        except Exception as exc:  # ne jamais laisser mourir le daemon
+            print(f"[!] Boucle Telegram : {exc}")
+            updates = []
+        for chat_id, text in updates:
             if str(chat_id) != allowed_chat:
                 print(f"[!] Commande refuse de champ {chat_id} (non autorise).")
                 continue
             print(f"[*] Commande Telegram : {text}")
-            bot_respond(config, chat_id, text)
+            try:
+                bot_respond(config, chat_id, text)
+            except Exception as exc:
+                # une commande qui plante ne doit pas arrêter la surveillance
+                print(f"[!] Erreur de traitement de « {text} » : {exc}")
+        time.sleep(1)
 
 
 # ---------------------------------------------------------------- web
@@ -2884,11 +2894,31 @@ class WebHandler(BaseHTTPRequestHandler):
         pass
 
 
+class QuietThreadingHTTPServer(ThreadingHTTPServer):
+    """Serveur HTTP qui n'inonde pas les logs quand un client se déconnecte."""
+
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        import sys as _sys
+        exc = _sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
+
 def start_web_server(config, foreground=False):
     web_cfg = config.get("web", {})
     port = web_cfg.get("port", 8080)
     bind = web_cfg.get("bind", "0.0.0.0")
-    server = ThreadingHTTPServer((bind, port), WebHandler)
+    try:
+        server = QuietThreadingHTTPServer((bind, port), WebHandler)
+    except OSError as exc:
+        print(f"[!] Dashboard indisponible sur {bind}:{port} — {exc}")
+        print("    (un autre netmon tourne peut-être déjà ?)")
+        if foreground:
+            sys.exit(1)
+        return None
     urls = [f"http://<ton-ip>:{port}"] + [
         f"http://{ip}:{port}" for ip in local_ips()
     ]
