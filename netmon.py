@@ -38,6 +38,8 @@ import json
 import re
 import shutil
 import socket
+import ssl
+import struct
 import subprocess
 import sys
 import threading
@@ -199,6 +201,35 @@ def load_history(limit=200):
 # ---------------------------------------------------------------- scan
 
 
+def interface_addresses():
+    """[(interface, adresse_ip, cidr)] IPv4 détectés sur la machine."""
+    pairs = []
+    try:
+        out = subprocess.run(
+            ["ip", "-o", "addr", "show"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout
+        for line in out.splitlines():
+            f = line.split()
+            if len(f) < 4 or f[2] != "inet":
+                continue
+            iface, addr = f[1], f[3]
+            if "/" not in addr:
+                continue
+            ip, _sep, mask = addr.partition("/")
+            try:
+                net = ipaddress.ip_network(addr, strict=False)
+            except ValueError:
+                continue
+            if net.is_loopback or net.is_link_local:
+                continue
+            if (iface, ip, str(net)) not in pairs:
+                pairs.append((iface, ip, str(net)))
+    except Exception:
+        pass
+    return pairs
+
+
 def interface_networks():
     """[(interface, réseau IPv4)] détectés sur la machine."""
     pairs = []
@@ -315,6 +346,211 @@ def parse_nmap(output):
     return hosts
 
 
+def _dns_name(data, off):
+    """Lit un nom DNS (avec compression) → (nom, offset_suivant)."""
+    labels, jumped, next_off, hops = [], False, off, 0
+    while off < len(data):
+        length = data[off]
+        if length == 0:
+            off += 1
+            if not jumped:
+                next_off = off
+            break
+        if (length & 0xC0) == 0xC0 and off + 1 < len(data):
+            ptr = ((length & 0x3F) << 8) | data[off + 1]
+            if not jumped:
+                next_off = off + 2
+            jumped = True
+            off = ptr
+            hops += 1
+            if hops > 20:
+                break
+            continue
+        off += 1
+        if off + length > len(data):
+            break
+        labels.append(data[off:off + length].decode("utf-8", "ignore"))
+        off += length
+        if not jumped:
+            next_off = off
+    return ".".join(labels), next_off
+
+
+def _parse_dns_response(data):
+    """Extrait les enregistrements A (IP) et PTR/SRV (noms) d'une réponse mDNS."""
+    records = []
+    if len(data) < 12:
+        return records
+    try:
+        qd, an, ns, ar = struct.unpack(">HHHH", data[4:12])
+    except struct.error:
+        return records
+    off = 12
+    for _ in range(qd):
+        _name, off = _dns_name(data, off)
+        off += 4
+    for _section, count in (("answer", an), ("authority", ns), ("additional", ar)):
+        for _ in range(count):
+            name, off = _dns_name(data, off)
+            if off + 10 > len(data):
+                return records
+            rtype, _rclass, _ttl, rdlen = struct.unpack(">HHIH", data[off:off + 10])
+            off += 10
+            if off + rdlen > len(data):
+                return records
+            if rtype == 1 and rdlen == 4:
+                ip = ".".join(str(b) for b in data[off:off + 4])
+                records.append({"type": "A", "name": name, "ip": ip})
+            elif rtype in (12, 33):
+                start = off + (6 if rtype == 33 else 0)
+                target, _ = _dns_name(data, start)
+                records.append({"type": "PTR" if rtype == 12 else "SRV",
+                                "name": name, "target": target})
+            off += rdlen
+    return records
+
+
+def _mdns_query(name):
+    labels = b"".join(bytes([len(p)]) + p.encode("utf-8") for p in name.split(".") if p)
+    return (b"\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+            + labels + b"\x00\x00\x0c\x00\x01")
+
+
+def mdns_discover(timeout=3.0):
+    """Découverte mDNS/Bonjour → {ip: {sources, name, services}}."""
+    services = [
+        "_services._dns-sd._udp.local",
+        "_http._tcp.local",
+        "_googlecast._tcp.local",
+        "_airplay._tcp.local",
+        "_raop._tcp.local",
+        "_ipp._tcp.local",
+        "_printer._tcp.local",
+        "_smb._tcp.local",
+        "_ssh._tcp.local",
+        "_workstation._tcp.local",
+    ]
+    found = {}
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
+        except OSError:
+            pass
+        sock.bind(("", 0))
+        sock.settimeout(0.4)
+        for svc in services:
+            try:
+                sock.sendto(_mdns_query(svc), ("224.0.0.251", 5353))
+            except OSError:
+                pass
+        end = time.time() + max(timeout, 0.5)
+        while time.time() < end:
+            try:
+                data, addr = sock.recvfrom(9000)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            ip = addr[0]
+            entry = found.setdefault(ip, {"sources": [], "name": "",
+                                          "services": []})
+            if "mdns" not in entry["sources"]:
+                entry["sources"].append("mdns")
+            for rec in _parse_dns_response(data):
+                if rec["type"] == "A" and rec.get("name"):
+                    entry["name"] = entry["name"] or rec["name"].replace(".local", "")
+                    target_ip = rec.get("ip")
+                    if target_ip and target_ip != ip:
+                        alias = found.setdefault(target_ip, {"sources": [],
+                                                             "name": "", "services": []})
+                        if "mdns" not in alias["sources"]:
+                            alias["sources"].append("mdns")
+                        alias["name"] = alias["name"] or entry["name"]
+                elif rec["type"] in ("PTR", "SRV") and rec.get("target"):
+                    svc = rec["target"].replace(".local", "")
+                    if svc and svc not in entry["services"]:
+                        entry["services"].append(svc)
+    except Exception:
+        pass
+    finally:
+        sock.close()
+    return found
+
+
+def ssdp_discover(timeout=3.0):
+    """Découverte SSDP/UPnP → {ip: {sources, server, services, location}}."""
+    message = (
+        "M-SEARCH * HTTP/1.1\r\n"
+        "HOST: 239.255.255.250:1900\r\n"
+        'MAN: "ssdp:discover"\r\n'
+        "MX: 2\r\n"
+        "ST: ssdp:all\r\n\r\n"
+    ).encode()
+    found = {}
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("", 0))
+        sock.settimeout(0.4)
+        sock.sendto(message, ("239.255.255.250", 1900))
+        end = time.time() + max(timeout, 0.5)
+        while time.time() < end:
+            try:
+                data, addr = sock.recvfrom(65535)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            ip = addr[0]
+            entry = found.setdefault(ip, {"sources": [], "server": "",
+                                          "services": [], "location": ""})
+            if "ssdp" not in entry["sources"]:
+                entry["sources"].append("ssdp")
+            text = data.decode("utf-8", "ignore")
+            for line in text.splitlines():
+                key, _, value = line.partition(":")
+                key = key.strip().lower()
+                if key == "server" and value.strip():
+                    entry["server"] = value.strip()[:100]
+                elif key == "st" and value.strip():
+                    if value.strip() not in entry["services"]:
+                        entry["services"].append(value.strip()[:100])
+                elif key == "location" and value.strip():
+                    entry["location"] = value.strip()[:160]
+    except Exception:
+        pass
+    finally:
+        sock.close()
+    return found
+
+
+def discover_hosts(network=None, timeout=3.0):
+    """Fusionne mDNS + SSDP, filtré sur le réseau scanné → {ip: infos}."""
+    merged = {}
+    for source in (mdns_discover(timeout), ssdp_discover(timeout)):
+        for ip, meta in source.items():
+            entry = merged.setdefault(ip, {"sources": [], "name": "",
+                                           "server": "", "services": [],
+                                           "location": ""})
+            for key in ("sources", "services"):
+                for value in meta.get(key, []):
+                    if value not in entry[key]:
+                        entry[key].append(value)
+            for key in ("name", "server", "location"):
+                if meta.get(key):
+                    entry[key] = meta[key]
+    if network:
+        try:
+            net = ipaddress.ip_network(network, strict=False)
+            merged = {ip: meta for ip, meta in merged.items()
+                      if ipaddress.ip_address(ip) in net}
+        except ValueError:
+            pass
+    return merged
+
+
 def scan_network(network):
     """Scan passif (ping sweep) du réseau avec nmap."""
     nmap = shutil.which("nmap")
@@ -377,10 +613,13 @@ def port_scan(ip, args, timeout):
     if not nmap:
         return [], ""
     try:
-        result = subprocess.run(
-            [nmap, *args, ip],
-            capture_output=True, text=True, timeout=timeout
-        )
+        cmd = [nmap, *args, ip]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        combined = (result.stdout or "") + (result.stderr or "")
+        if "failed to determine route" in combined.lower() or "quitting" in combined.lower():
+            # Environnement Android/PRoot restreint : scan TCP non privilégié
+            cmd = [nmap, "--unprivileged", *args, ip]
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         return parse_nmap_ports(result.stdout), parse_nmap_os(result.stdout)
     except Exception as exc:
         print(f"[!] Scan de ports échoué sur {ip} : {exc}")
@@ -1021,6 +1260,31 @@ def _scan_once(config, baseline, network):
                if info.get("ip") not in own}
     print(f"[*] {len(current)} appareil(s) en ligne.")
 
+    # Découverte complémentaire mDNS/Bonjour + SSDP/UPnP : beaucoup d'appareils
+    # (TV, Chromecast, imprimantes, NAS, enceintes) ne répondent pas au ping TCP.
+    try:
+        discovered = discover_hosts(network, timeout=3.0)
+    except Exception as exc:
+        discovered = {}
+        print(f"[!] Découverte mDNS/SSDP : {exc}")
+    if discovered:
+        known_ips = {info.get("ip") for info in current.values()}
+        added = 0
+        for ip, meta in discovered.items():
+            if ip in own or ip in known_ips:
+                continue
+            label = (meta.get("name") or meta.get("server")
+                     or "découvert via " + "/".join(meta.get("sources", [])))
+            current[f"IP:{ip}"] = {
+                "ip": ip,
+                "vendor": str(label)[:100],
+                "discovery": "/".join(meta.get("sources", [])),
+                "services": meta.get("services", [])[:8],
+            }
+            added += 1
+        if added:
+            print(f"[*] {added} appareil(s) supplémentaire(s) via mDNS/SSDP.")
+
     new_devices, vanished = compare(baseline, current, config.get("notify_vanished", False))
 
     messages = []
@@ -1345,6 +1609,9 @@ def bot_respond(config, chat_id, text):
             "🤖 <b>netmon — commandes</b>\n"
             "/status — dernier scan (heure, nb en ligne)\n"
             "/diag — diagnostic réseau (Wi-Fi, IP, cibles du scan)\n"
+            "/ip <ip|domaine> — analyse complète d'une IP\n"
+            "/mac <mac> — analyse d'une adresse MAC (fabricant, type)\n"
+            "/net — analyse du réseau local (interfaces, passerelle, DNS, Wi-Fi)\n"
             "/scan — lancer un scan immédiatement\n"
             "/devices — appareils connus\n"
             "/name <ip> <nom> — renommer un appareil (ex : /name 192.168.1.42 TV salon)\n"
@@ -1378,6 +1645,27 @@ def bot_respond(config, chat_id, text):
             f"({html.escape(str(w.get('state') or 'inconnu'))})\n"
             f"🧭 nmap : {'OK' if d.get('nmap') else 'absent'}"
         ))
+    elif cmd in ("/ip", "/mac", "/net"):
+        parts = text.split(maxsplit=1)
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        try:
+            if cmd == "/net":
+                send_telegram(config, "🛰️ Analyse du réseau local...")
+                send_telegram(config, format_network_analysis(analyze_network(config)))
+            elif cmd == "/mac":
+                if not arg:
+                    send_telegram(config, "💡 Usage : /mac <adresse MAC>\nex : /mac A4:50:46:12:34:56")
+                    return
+                send_telegram(config, "🔎 Analyse de la MAC...")
+                send_telegram(config, format_mac_analysis(analyze_mac(arg, online=True)))
+            else:
+                if not arg:
+                    send_telegram(config, "💡 Usage : /ip <ip|domaine>\nex : /ip 192.168.1.1  ou  /ip example.com")
+                    return
+                send_telegram(config, "🔎 Analyse en cours (ports, web, TLS, whois)...")
+                send_telegram(config, format_ip_analysis(analyze_ip(arg, deep=True, online=True)))
+        except Exception as exc:
+            send_telegram(config, f"❌ Analyse impossible : {html.escape(str(exc))}")
     elif cmd == "/scan":
         send_telegram(config, "⏳ Scan en cours...")
         run_scan(config, load_baseline())
@@ -1583,6 +1871,567 @@ def run_bot(config):
         time.sleep(1)
 
 
+# ---------------------------------------------------------------- analyse
+
+COMMON_PORTS = (
+    "21,22,23,53,80,81,110,139,143,443,445,548,554,631,993,995,1883,1900,"
+    "3000,3306,3389,5000,5353,5555,7000,8000,8008,8009,8080,8081,8443,8888,"
+    "9000,9100,32400,62078"
+)
+
+
+def normalize_mac(mac):
+    """Normalise une MAC en AA:BB:CC:DD:EE:FF. Lève ValueError si invalide."""
+    raw = re.sub(r"[^0-9A-Fa-f]", "", str(mac or ""))
+    if len(raw) != 12:
+        raise ValueError("adresse MAC invalide (12 chiffres hexadécimaux attendus)")
+    return ":".join(raw[i:i + 2] for i in range(0, 12, 2)).upper()
+
+
+_OUI_DB = {"loaded": False, "map": {}}
+
+
+def _load_oui_db():
+    """Charge la base OUI de nmap (1,3 Mo) + quelques préfixes connus."""
+    if _OUI_DB["loaded"]:
+        return _OUI_DB["map"]
+    mapping = {}
+    candidates = [
+        Path("/data/data/com.termux/files/usr/share/nmap/nmap-mac-prefixes"),
+        Path("/usr/share/nmap/nmap-mac-prefixes"),
+        Path("/usr/local/share/nmap/nmap-mac-prefixes"),
+        BASE_DIR / "nmap-mac-prefixes",
+    ]
+    for path in candidates:
+        try:
+            if not path.exists():
+                continue
+            for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split(None, 1)
+                if len(parts) == 2 and re.fullmatch(r"[0-9A-Fa-f]{6}", parts[0]):
+                    mapping[parts[0].upper()] = parts[1].strip()
+            if mapping:
+                break
+        except Exception:
+            continue
+    for prefix, vendor in OUI_EXTRA.items():
+        mapping.setdefault(prefix.replace(":", "").upper(), vendor)
+    _OUI_DB.update(loaded=True, map=mapping)
+    return mapping
+
+
+def oui_lookup(mac, online=False):
+    """Fabricant d'une MAC → (vendor, source). Base locale puis API optionnelle."""
+    norm = normalize_mac(mac)
+    prefix = norm.replace(":", "")[:6]
+    db = _load_oui_db()
+    vendor = db.get(prefix, "")
+    source = "nmap-mac-prefixes" if vendor else ""
+    if not vendor:
+        vendor = OUI_EXTRA.get(norm[:8], "")
+        source = "oui-local" if vendor else ""
+    if not vendor and online:
+        try:
+            req = urllib.request.Request(
+                f"https://api.macvendors.com/{urllib.parse.quote(norm)}",
+                headers={"User-Agent": "netmon/5"},
+            )
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                text = resp.read().decode("utf-8", "ignore").strip()
+            if text and len(text) < 120 and "not found" not in text.lower():
+                vendor, source = text, "macvendors.com"
+        except Exception:
+            pass
+    return vendor, source
+
+
+def mac_flags(mac):
+    """Analyse binaire d'une MAC : unicast/multicast, admin local, aléatoire."""
+    norm = normalize_mac(mac)
+    first = int(norm.split(":")[0], 16)
+    multicast = bool(first & 0x01)
+    locally_administered = bool(first & 0x02)
+    return {
+        "mac": norm,
+        "oui": norm[:8],
+        "nic": norm[9:],
+        "multicast": multicast,
+        "locally_administered": locally_administered,
+        "broadcast": norm == "FF:FF:FF:FF:FF:FF",
+        "randomized": locally_administered and norm != "FF:FF:FF:FF:FF:FF",
+    }
+
+
+def analyze_mac(mac, online=True):
+    """Dossier complet d'une adresse MAC (fabricant, type, appareil connu)."""
+    norm = normalize_mac(mac)
+    flags = mac_flags(norm)
+    vendor, source = oui_lookup(norm, online=online)
+    devices = load_baseline()
+    aliases = load_aliases()
+    ports_base = load_ports_base()
+    rec = devices.get(norm)
+    result = {
+        "ok": True,
+        "mac": norm,
+        "vendor": vendor,
+        "vendor_source": source,
+        "oui": flags["oui"],
+        "nic": flags["nic"],
+        "type": ("multicast" if flags["multicast"] else "unicast"),
+        "locally_administered": flags["locally_administered"],
+        "randomized": flags["randomized"] and not vendor,
+        "broadcast": flags["broadcast"],
+        "known": bool(rec),
+        "alias": aliases.get(norm, ""),
+        "ports": (ports_base.get(norm, {}) or {}).get("ports", []),
+    }
+    if rec:
+        for key in ("ip", "hostname", "type", "confidence", "os", "os_family",
+                    "first_seen", "last_seen", "seen", "banner"):
+            if rec.get(key) not in (None, "", []):
+                result[key] = rec[key]
+    return result
+
+
+def _ip_scope(obj):
+    return {
+        "version": obj.version,
+        "private": obj.is_private,
+        "global": obj.is_global,
+        "loopback": obj.is_loopback,
+        "link_local": obj.is_link_local,
+        "multicast": obj.is_multicast,
+        "reserved": obj.is_reserved,
+        "unspecified": obj.is_unspecified,
+    }
+
+
+def _interface_for_ip(ip):
+    """Interface/sous-réseau local qui contient cette IP (si elle est locale)."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return {}
+    for iface, cidr in interface_networks():
+        try:
+            net = ipaddress.ip_network(cidr, strict=False)
+        except ValueError:
+            continue
+        if addr in net:
+            return {
+                "interface": iface,
+                "cidr": cidr,
+                "network": str(net.network_address),
+                "netmask": str(net.netmask),
+                "broadcast": str(net.broadcast_address),
+                "hosts": max(net.num_addresses - 2, 0),
+            }
+    return {}
+
+
+def tcp_latency(ip, ports=(80, 443, 22, 53, 8080)):
+    """Latence TCP approximative (ms) sur le premier port qui répond."""
+    best = None
+    for port in ports:
+        start = time.time()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(1.2)
+        try:
+            sock.connect((ip, port))
+            elapsed = (time.time() - start) * 1000
+            best = round(elapsed, 1) if best is None else min(best, round(elapsed, 1))
+        except Exception:
+            pass
+        finally:
+            sock.close()
+    return best
+
+
+def _http_probe_one(ip, port):
+    scheme = "https" if port in (443, 8443) else "http"
+    url = f"{scheme}://{ip}:{port}/"
+    context = ssl._create_unverified_context() if scheme == "https" else None
+    req = urllib.request.Request(url, headers={"User-Agent": "netmon/5"})
+    try:
+        with urllib.request.urlopen(req, timeout=5, context=context) as resp:
+            body = resp.read(65536).decode("utf-8", "ignore")
+            headers = resp.headers
+            status = getattr(resp, "status", 200)
+            final_url = resp.geturl()
+    except Exception as exc:
+        status = getattr(exc, "code", None)
+        headers = getattr(exc, "headers", None)
+        try:
+            body = exc.read(65536).decode("utf-8", "ignore")
+        except Exception:
+            body = ""
+        final_url = url
+        if status is None:
+            return None
+    title = ""
+    m = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
+    if m:
+        title = re.sub(r"\s+", " ", m.group(1)).strip()[:120]
+    return {
+        "url": final_url,
+        "status": status,
+        "server": (headers.get("Server", "") if headers else ""),
+        "powered_by": (headers.get("X-Powered-By", "") if headers else ""),
+        "title": title,
+    }
+
+
+def http_probe(ip, ports):
+    """Sonde les services web ouverts → liste de réponses HTTP(S)."""
+    web_ports = [p for p in (80, 8080, 8008, 443, 8443) if p in ports]
+    results = []
+    for port in web_ports:
+        info = _http_probe_one(ip, port)
+        if info:
+            info["port"] = port
+            results.append(info)
+    return results
+
+
+def tls_certificate(ip, port=443):
+    """Certificat TLS (sujet, émetteur, dates, SAN) si disponible."""
+    try:
+        context = ssl._create_unverified_context()
+        with socket.create_connection((ip, port), timeout=5) as raw:
+            with context.wrap_socket(raw, server_hostname=ip) as tls:
+                der = tls.getpeercert(binary_form=True)
+                cipher = tls.cipher()
+    except Exception:
+        return {}
+    openssl = shutil.which("openssl")
+    result = {"port": port}
+    if cipher:
+        result["cipher"] = cipher[0]
+        result["tls_version"] = cipher[1]
+    if der and openssl:
+        try:
+            proc = subprocess.run(
+                [openssl, "x509", "-inform", "DER", "-noout", "-subject",
+                 "-issuer", "-dates", "-ext", "subjectAltName"],
+                input=der, capture_output=True, timeout=10,
+            )
+            text = proc.stdout.decode("utf-8", "ignore")
+            for line in text.splitlines():
+                low = line.lower()
+                if low.startswith("subject="):
+                    result["subject"] = line.split("=", 1)[1].strip()
+                elif low.startswith("issuer="):
+                    result["issuer"] = line.split("=", 1)[1].strip()
+                elif low.startswith("notbefore="):
+                    result["not_before"] = line.split("=", 1)[1].strip()
+                elif low.startswith("notafter="):
+                    result["not_after"] = line.split("=", 1)[1].strip()
+                elif "dns:" in low or "ip address:" in low:
+                    result.setdefault("san", []).append(line.strip()[:160])
+        except Exception:
+            pass
+    return result
+
+
+def public_ip_info(target=None):
+    """Géolocalisation / ASN via ip-api.com (gratuit, sans clé)."""
+    url = "http://ip-api.com/json/"
+    if target:
+        url += urllib.parse.quote(str(target))
+    url += ("?fields=status,message,country,countryCode,regionName,city,zip,"
+            "lat,lon,timezone,isp,org,as,asname,reverse,mobile,proxy,hosting,query")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "netmon/5"})
+        with urllib.request.urlopen(req, timeout=7) as resp:
+            data = json.loads(resp.read().decode("utf-8", "ignore"))
+        if data.get("status") == "success":
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def whois_info(ip):
+    """Extrait les champs utiles d'un whois public (si l'outil est présent)."""
+    try:
+        if ipaddress.ip_address(ip).is_private:
+            return {}
+    except ValueError:
+        return {}
+    exe = shutil.which("whois")
+    if not exe:
+        return {}
+    try:
+        out = subprocess.run([exe, ip], capture_output=True, text=True,
+                             timeout=12).stdout
+    except Exception:
+        return {}
+    wanted = ("netname", "orgname", "org-name", "descr", "country", "inetnum",
+              "netrange", "origin", "mnt-by")
+    info = {}
+    for line in out.splitlines():
+        key, sep, value = line.partition(":")
+        if not sep:
+            continue
+        key = key.strip().lower()
+        if key in wanted and value.strip():
+            info.setdefault(key, []).append(value.strip()[:160])
+    return {k: v[:3] for k, v in info.items()}
+
+
+def analyze_ip(target, deep=True, online=True):
+    """Dossier complet d'une IP (ou nom d'hôte) : réseau, ports, web, TLS, whois."""
+    raw = str(target or "").strip()
+    if not raw:
+        raise ValueError("cible vide")
+    resolved = []
+    try:
+        ip = str(ipaddress.ip_address(raw))
+    except ValueError:
+        try:
+            for info in socket.getaddrinfo(raw, None):
+                addr = info[4][0]
+                if addr not in resolved:
+                    resolved.append(addr)
+        except Exception:
+            raise ValueError(f"IP ou nom d'hôte introuvable : {raw}")
+        if not resolved:
+            raise ValueError(f"IP ou nom d'hôte introuvable : {raw}")
+        ip = resolved[0]
+    obj = ipaddress.ip_address(ip)
+    result = {
+        "ok": True,
+        "input": raw,
+        "ip": ip,
+        "resolved": resolved,
+        "reverse_dns": reverse_dns(ip),
+        "scope": _ip_scope(obj),
+        "interface": _interface_for_ip(ip),
+        "gateway": (ip == gateway_ip()),
+        "device": {},
+        "ports": [],
+        "http": [],
+        "tls": {},
+        "public": {},
+        "whois": {},
+        "latency_ms": tcp_latency(ip),
+    }
+    devices = load_baseline()
+    aliases = load_aliases()
+    for mac, rec in devices.items():
+        if rec.get("ip") == ip:
+            result["device"] = {"mac": mac, **rec,
+                                "alias": aliases.get(mac, "")}
+            break
+    if deep:
+        # Scan ciblé des ports les plus courants. `-Pn` évite l'échec de découverte
+        # d'hôte propre à Android/PRoot ; `--version-light` garde un scan rapide.
+        args = [
+            "-Pn", "-sV", "--version-light", "-T4",
+            "-p", COMMON_PORTS,
+            "--host-timeout", "90s",
+        ]
+        entries, os_guess = port_scan(ip, args, 120)
+        result["ports"] = [
+            {"port": p, "service": s, "version": v} for p, s, v in entries
+        ]
+        result["os_guess"] = os_guess
+        open_ports = {int(p) for p, _s, _v in entries}
+        result["http"] = http_probe(ip, open_ports)
+        if 443 in open_ports or 8443 in open_ports:
+            result["tls"] = tls_certificate(ip, 443 if 443 in open_ports else 8443)
+    if obj.is_global:
+        if online:
+            result["public"] = public_ip_info(ip)
+            result["whois"] = whois_info(ip)
+    return result
+
+
+def analyze_network(config=None):
+    """Vue complète du réseau local : interfaces, passerelle, DNS, Wi-Fi, voisins."""
+    config = config or load_config()
+    interfaces = []
+    local_by_cidr = {}
+    for iface, ip, cidr in interface_addresses():
+        local_by_cidr.setdefault(cidr, ip)
+    for iface, cidr in interface_networks():
+        try:
+            net = ipaddress.ip_network(cidr, strict=False)
+            interfaces.append({
+                "interface": iface,
+                "cidr": cidr,
+                "ip": local_by_cidr.get(cidr, str(next(net.hosts(), net.network_address))),
+                "network": str(net.network_address),
+                "netmask": str(net.netmask),
+                "broadcast": str(net.broadcast_address),
+                "hosts": max(net.num_addresses - 2, 0),
+                "mobile": iface.startswith(MOBILE_IFACE_PREFIXES),
+            })
+        except ValueError:
+            continue
+    neighbors = []
+    try:
+        out = subprocess.run(["ip", "neigh", "show"], capture_output=True,
+                             text=True, timeout=10).stdout
+        for line in out.splitlines():
+            m = re.match(r"(\d+\.\d+\.\d+\.\d+)\s+dev\s+(\S+)(?:\s+lladdr\s+([0-9a-fA-F:]{17}))?", line)
+            if m:
+                ip, iface, mac = m.groups()
+                vendor = oui_lookup(mac, online=False)[0] if mac else ""
+                neighbors.append({"ip": ip, "interface": iface,
+                                  "mac": (mac or "").upper(), "vendor": vendor})
+    except Exception:
+        pass
+    gw = gateway_ip()
+    if not gw:
+        # `ip route` indisponible (Android/PRoot) : convention .1 du LAN
+        for iface, cidr in interface_networks():
+            if iface.startswith(MOBILE_IFACE_PREFIXES):
+                continue
+            try:
+                net = ipaddress.ip_network(cidr, strict=False)
+                gw = str(net.network_address + 1)
+                break
+            except ValueError:
+                continue
+    gw_info = _get_gateway_mac()
+    nmap_version = ""
+    nmap = shutil.which("nmap")
+    if nmap:
+        try:
+            nmap_version = subprocess.run(
+                [nmap, "--version"], capture_output=True, text=True, timeout=8
+            ).stdout.splitlines()[0]
+        except Exception:
+            pass
+    return {
+        "ok": True,
+        "hostname": socket.gethostname(),
+        "interfaces": interfaces,
+        "subnets": detect_subnets(),
+        "targets": networks_to_scan(config),
+        "gateway": {"ip": gw, "mac": gw_info[1] if gw_info else ""},
+        "dns_servers": read_dns_servers(),
+        "wifi": wifi_status(),
+        "neighbors": neighbors,
+        "public": public_ip_info(None),
+        "known_devices": len(load_baseline()),
+        "last_scan": (load_history(1) or [{}])[0].get("ts", ""),
+        "nmap": nmap or "",
+        "nmap_version": nmap_version,
+        "oui_prefixes": len(_load_oui_db()),
+    }
+
+
+def format_ip_analysis(d):
+    """Résumé Telegram lisible d'une analyse IP."""
+    if not d.get("ok"):
+        return f"❌ {html.escape(str(d.get('error')))}"
+    scope = d.get("scope") or {}
+    lines = [f"🔎 <b>{html.escape(d.get('ip', ''))}</b>"]
+    if d.get("input") != d.get("ip"):
+        lines.append(f"↳ depuis <code>{html.escape(str(d.get('input')))}</code>")
+    if d.get("reverse_dns"):
+        lines.append(f"🏷️ {html.escape(d['reverse_dns'])}")
+    kind = ("privée" if scope.get("private") else
+            "publique" if scope.get("global") else "spéciale")
+    lines.append(f"🌐 IP {kind}" + (f" · latence {d['latency_ms']} ms"
+                                    if d.get("latency_ms") is not None else ""))
+    iface = d.get("interface") or {}
+    if iface:
+        lines.append(f"📡 {html.escape(str(iface.get('interface')))} · "
+                     f"{html.escape(str(iface.get('cidr')))} · "
+                     f"{iface.get('hosts', 0)} hôtes")
+    if d.get("gateway"):
+        lines.append("🚪 C'est la passerelle du réseau")
+    dev = d.get("device") or {}
+    if dev:
+        lines.append(f"💾 Connu : {html.escape(str(dev.get('alias') or dev.get('hostname') or '—'))} "
+                     f"({html.escape(str(dev.get('mac') or ''))})")
+    ports = d.get("ports") or []
+    if ports:
+        lines.append(f"🔓 <b>{len(ports)} port(s) ouvert(s)</b>")
+        for p in ports[:15]:
+            ver = f" {p['version']}" if p.get("version") else ""
+            lines.append(f"   • {p['port']}/tcp {html.escape(p['service'])}{html.escape(ver)}")
+    for web in (d.get("http") or [])[:3]:
+        lines.append(f"🌍 HTTP {web.get('port')} → {web.get('status')} "
+                     f"{html.escape(web.get('server') or '')} "
+                     f"{html.escape(web.get('title') or '')}".strip())
+    tls = d.get("tls") or {}
+    if tls.get("subject"):
+        lines.append(f"🔐 {html.escape(tls['subject'][:100])}")
+        lines.append(f"   émetteur : {html.escape(str(tls.get('issuer', ''))[:100])}")
+        lines.append(f"   validité : {html.escape(str(tls.get('not_before', '')))} → "
+                     f"{html.escape(str(tls.get('not_after', '')))}")
+    pub = d.get("public") or {}
+    if pub:
+        lines.append(f"📍 {html.escape(str(pub.get('country', '')))} / "
+                     f"{html.escape(str(pub.get('city', '')))}")
+        lines.append(f"🏢 {html.escape(str(pub.get('isp', '')))} · "
+                     f"{html.escape(str(pub.get('as', '')))}")
+        flags = [k for k in ("proxy", "hosting", "mobile") if pub.get(k)]
+        if flags:
+            lines.append("⚠️ " + ", ".join(flags))
+    who = d.get("whois") or {}
+    if who.get("orgname") or who.get("netname"):
+        lines.append("📋 " + html.escape(" · ".join(
+            (who.get("netname") or [])[:1] + (who.get("orgname") or [])[:1])))
+    return "\n".join(lines)
+
+
+def format_mac_analysis(d):
+    """Résumé Telegram lisible d'une analyse MAC."""
+    if not d.get("ok"):
+        return f"❌ {html.escape(str(d.get('error')))}"
+    lines = [f"🏷️ <b>{html.escape(d['mac'])}</b>"]
+    lines.append(f"🏭 Fabricant : {html.escape(d.get('vendor') or 'inconnu')}"
+                 + (f" ({html.escape(d['vendor_source'])})" if d.get("vendor_source") else ""))
+    lines.append(f"🔢 OUI {html.escape(d['oui'])} · NIC {html.escape(d['nic'])}")
+    lines.append(f"📦 Type : {d.get('type')}" +
+                 (" · administration locale" if d.get("locally_administered") else "") +
+                 (" · <b>MAC aléatoire probable</b>" if d.get("randomized") else ""))
+    if d.get("known"):
+        lines.append(f"💾 Appareil connu : {html.escape(str(d.get('alias') or d.get('hostname') or ''))}")
+        lines.append(f"   IP {html.escape(str(d.get('ip') or '—'))} · "
+                     f"{html.escape(str(d.get('type') or '—'))}")
+        if d.get("ports"):
+            lines.append("🔓 Ports : " + html.escape(", ".join(d["ports"][:15])))
+    else:
+        lines.append("❔ Absente de la base des appareils connus")
+    return "\n".join(lines)
+
+
+def format_network_analysis(d):
+    """Résumé Telegram lisible d'une analyse réseau."""
+    lines = [f"🛰️ <b>Réseau de {html.escape(d.get('hostname') or 'cet appareil')}</b>"]
+    for it in d.get("interfaces") or []:
+        lines.append(f"📡 {html.escape(it['interface'])} · {html.escape(it['cidr'])}"
+                     f" · {it['hosts']} hôtes"
+                     + (" · mobile" if it.get("mobile") else ""))
+    gw = d.get("gateway") or {}
+    if gw.get("ip"):
+        lines.append(f"🚪 Passerelle : {html.escape(gw['ip'])}"
+                     + (f" ({html.escape(gw['mac'])})" if gw.get("mac") else ""))
+    if d.get("dns_servers"):
+        lines.append("🧭 DNS : " + html.escape(", ".join(d["dns_servers"])))
+    wifi = d.get("wifi") or {}
+    if wifi.get("ssid"):
+        lines.append(f"📶 Wi-Fi : {html.escape(wifi['ssid'])} ({html.escape(str(wifi.get('state', '')))})")
+    pub = d.get("public") or {}
+    if pub:
+        lines.append(f"🌍 IP publique : {html.escape(str(pub.get('query', '')))}")
+        lines.append(f"   {html.escape(str(pub.get('isp', '')))} · {html.escape(str(pub.get('as', '')))}")
+    lines.append(f"💾 Appareils connus : {d.get('known_devices', 0)}")
+    if d.get("nmap_version"):
+        lines.append(f"🧰 {html.escape(d['nmap_version'])}")
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------- web
 
 
@@ -1757,6 +2606,23 @@ PAGE = """<!doctype html>
   }
   .net-hint b { color:#78350f; }
   .net-hint code { background:#fef3c7; color:#92400e; }
+
+  /* ---------- analyse ---------- */
+  .analy-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:14px; }
+  .analy-card { border:1px solid var(--line); border-radius:14px; background:#fbfcfe; padding:14px; }
+  .analy-card h3 { margin:0 0 10px; font-size:13px; font-weight:800; color:#0b1220; }
+  .analy-card .toolbar { margin-bottom:10px; }
+  .analy-card .toolbar input { flex:1; min-width:140px; }
+  .analy-result { font-size:12px; line-height:1.55; color:var(--text); word-break:break-word; }
+  .analy-result .kv { display:flex; justify-content:space-between; gap:10px; padding:5px 0; border-bottom:1px dashed #e6ecf4; }
+  .analy-result .kv:last-child { border-bottom:0; }
+  .analy-result .kv span { color:var(--muted); }
+  .analy-result .kv b { color:#0b1220; text-align:right; font-variant-numeric:tabular-nums; }
+  .analy-result .section-title { margin:10px 0 4px; font-size:10px; font-weight:800; letter-spacing:.8px; text-transform:uppercase; color:#94a3b8; }
+  .analy-result .chip { display:inline-block; margin:2px 3px 2px 0; padding:2px 7px; border-radius:999px; font-size:10.5px; font-weight:700; background:#eef2f7; color:#475569; border:1px solid #e2e8f0; }
+  .analy-result .chip.ok { background:#d1fae5; color:#047857; border-color:#a7f3d0; }
+  .analy-result .chip.warn { background:#fef3c7; color:#b45309; border-color:#fde68a; }
+  .analy-result .error { color:#b91c1c; }
 
   /* ---------- panels ---------- */
   .panel {
@@ -1970,6 +2836,7 @@ PAGE = """<!doctype html>
     <button class="tab active" data-tab="overview" type="button">📡 Vue d'ensemble</button>
     <button class="tab" data-tab="devices" type="button">🕵️ Appareils</button>
     <button class="tab" data-tab="activity" type="button">📈 Activité</button>
+    <button class="tab" data-tab="analysis" type="button">🔬 Analyse</button>
   </nav>
 
   <div id="netHint" class="net-hint" hidden></div>
@@ -2071,6 +2938,41 @@ PAGE = """<!doctype html>
       </div>
     </div>
     <div id="historyWrap"></div>
+  </section>
+
+  <section class="panel" data-tab="analysis">
+    <div class="panel-head">
+      <div>
+        <p class="eyebrow">INVESTIGATION</p>
+        <h2>🔬 Analyse IP / MAC / réseau</h2>
+      </div>
+      <span class="badge type">nmap · whois · TLS</span>
+    </div>
+    <div class="analy-grid">
+      <div class="analy-card">
+        <h3>🌐 Analyser une IP ou un domaine</h3>
+        <div class="toolbar">
+          <input id="analyIp" placeholder="192.168.1.1 ou example.com" autocomplete="off">
+          <button class="btn primary" id="analyIpBtn" type="button">Analyser</button>
+        </div>
+        <div class="analy-result" id="analyIpResult"><span class="muted">Ports, services, web, TLS, whois…</span></div>
+      </div>
+      <div class="analy-card">
+        <h3>🏷️ Analyser une adresse MAC</h3>
+        <div class="toolbar">
+          <input id="analyMac" placeholder="AA:BB:CC:DD:EE:FF" autocomplete="off">
+          <button class="btn primary" id="analyMacBtn" type="button">Analyser</button>
+        </div>
+        <div class="analy-result" id="analyMacResult"><span class="muted">Fabricant (OUI), type, MAC aléatoire…</span></div>
+      </div>
+      <div class="analy-card">
+        <h3>🛰️ Vue du réseau local</h3>
+        <div class="toolbar">
+          <button class="btn primary" id="analyNetBtn" type="button">Analyser le réseau</button>
+        </div>
+        <div class="analy-result" id="analyNetResult"><span class="muted">Interfaces, passerelle, DNS, Wi-Fi, IP publique…</span></div>
+      </div>
+    </div>
   </section>
 
   <div class="footer">
@@ -2454,6 +3356,144 @@ document.querySelectorAll(".stat[data-stat]").forEach(el => {
   el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openStat(el.dataset.stat); } });
 });
 
+function anaKv(label, value) {
+  return `<div class="kv"><span>${esc(label)}</span><b>${value}</b></div>`;
+}
+function anaTitle(text) {
+  return `<div class="section-title">${esc(text)}</div>`;
+}
+function anaChips(items, cls) {
+  return (items || []).map(x => `<span class="chip ${cls || ""}">${esc(String(x))}</span>`).join("");
+}
+function anaError(d) {
+  return `<div class="error">❌ ${esc(String((d && d.error) || "Analyse impossible"))}</div>`;
+}
+
+function ipView(d) {
+  if (!d || d.ok === false) return anaError(d);
+  let h = anaKv("IP", esc(d.ip));
+  if (d.reverse_dns) h += anaKv("Nom inverse", esc(d.reverse_dns));
+  const sc = d.scope || {};
+  h += anaKv("Portée", sc.private ? "privée (LAN)" : sc.global ? "publique" : "spéciale");
+  if (d.latency_ms != null) h += anaKv("Latence", d.latency_ms + " ms");
+  if (d.gateway) h += anaKv("Rôle", "passerelle du réseau 🚪");
+  const it = d.interface || {};
+  if (it.interface) h += anaKv("Interface", esc(it.interface) + " · " + esc(it.cidr) + " · " + it.hosts + " hôtes");
+  const dev = d.device || {};
+  if (dev.mac) h += anaKv("Appareil connu", esc(dev.alias || dev.hostname || "—") + " · " + esc(dev.mac));
+  const ports = d.ports || [];
+  if (ports.length) {
+    h += anaTitle("Ports ouverts (" + ports.length + ")");
+    h += ports.map(p => `<div class="kv"><span>${esc(p.port)}/tcp</span><b>${esc(p.service || "?")}${p.version ? " · " + esc(p.version) : ""}</b></div>`).join("");
+  } else {
+    h += `<div class="muted" style="margin-top:6px">Aucun port ouvert détecté.</div>`;
+  }
+  (d.http || []).forEach(w => {
+    h += anaTitle("Web " + w.port);
+    h += anaKv("Statut", esc(String(w.status)));
+    if (w.server) h += anaKv("Serveur", esc(w.server));
+    if (w.title) h += anaKv("Titre", esc(w.title));
+  });
+  const t = d.tls || {};
+  if (t.subject) {
+    h += anaTitle("Certificat TLS " + (t.port || 443));
+    h += anaKv("Sujet", esc(t.subject));
+    h += anaKv("Émetteur", esc(t.issuer || "—"));
+    h += anaKv("Validité", esc((t.not_before || "?") + " → " + (t.not_after || "?")));
+    if (t.tls_version) h += anaKv("Protocole", esc(t.tls_version));
+  }
+  const p = d.public || {};
+  if (p.query) {
+    h += anaTitle("Géolocalisation / opérateur");
+    h += anaKv("Pays / ville", esc((p.country || "") + (p.city ? " · " + p.city : "")));
+    h += anaKv("FAI", esc(p.isp || "—"));
+    if (p.as) h += anaKv("AS", esc(p.as));
+    const flags = ["proxy", "hosting", "mobile"].filter(k => p[k]);
+    if (flags.length) h += `<div style="margin-top:4px">${anaChips(flags, "warn")}</div>`;
+  }
+  const w = d.whois || {};
+  if ((w.netname || w.orgname || []).length) {
+    h += anaTitle("Whois");
+    h += anaKv("Réseau", esc((w.netname || [])[0] || "—"));
+    h += anaKv("Organisation", esc((w.orgname || [])[0] || "—"));
+  }
+  return h;
+}
+
+function macView(d) {
+  if (!d || d.ok === false) return anaError(d);
+  let h = anaKv("MAC", esc(d.mac));
+  h += anaKv("Fabricant", esc(d.vendor || "inconnu") + (d.vendor_source ? `<br><small class="muted">${esc(d.vendor_source)}</small>` : ""));
+  h += anaKv("OUI / NIC", esc(d.oui) + " · " + esc(d.nic));
+  h += anaKv("Type", esc(d.type) + (d.locally_administered ? " · admin locale" : ""));
+  if (d.randomized) h += `<div style="margin-top:6px">${anaChips(["MAC aléatoire probable"], "warn")}</div>`;
+  if (d.known) {
+    h += anaTitle("Appareil connu");
+    h += anaKv("Nom", esc(d.alias || d.hostname || "—"));
+    h += anaKv("IP", esc(d.ip || "—"));
+    if (d.type) h += anaKv("Classification", esc(d.type));
+    if (d.ports && d.ports.length) h += anaKv("Ports", anaChips(d.ports.slice(0, 15)));
+  } else {
+    h += `<div class="muted" style="margin-top:8px">❔ Absente de la base des appareils connus.</div>`;
+  }
+  return h;
+}
+
+function netView(d) {
+  if (!d || d.ok === false) return anaError(d);
+  let h = "";
+  (d.interfaces || []).forEach(it => {
+    h += anaTitle("Interface " + it.interface + (it.mobile ? " (mobile)" : ""));
+    h += anaKv("IP locale", esc(it.ip));
+    h += anaKv("Sous-réseau", esc(it.cidr));
+    h += anaKv("Masque", esc(it.netmask));
+    h += anaKv("Hôtes", String(it.hosts));
+  });
+  const gw = d.gateway || {};
+  if (gw.ip) h += anaKv("Passerelle", esc(gw.ip) + (gw.mac ? " · " + esc(gw.mac) : ""));
+  if (d.dns_servers && d.dns_servers.length) h += anaKv("DNS", esc(d.dns_servers.join(", ")));
+  const w = d.wifi || {};
+  if (w.ssid) h += anaKv("Wi-Fi", esc(w.ssid) + " · " + esc(w.state || ""));
+  const p = d.public || {};
+  if (p.query) {
+    h += anaTitle("Accès Internet");
+    h += anaKv("IP publique", esc(p.query));
+    h += anaKv("FAI", esc(p.isp || "—"));
+    if (p.as) h += anaKv("AS", esc(p.as));
+  }
+  h += anaKv("Appareils connus", String(d.known_devices || 0));
+  if (d.nmap_version) h += anaKv("nmap", esc(d.nmap_version));
+  h += anaKv("Préfixes OUI", String(d.oui_prefixes || 0));
+  return h;
+}
+
+async function runAnalysis(kind, url, outId) {
+  const out = $(outId);
+  if (!out) return;
+  out.innerHTML = `<span class="muted">⏳ Analyse en cours…</span>`;
+  try {
+    const res = await fetch(url, { cache: "no-store" });
+    const data = await res.json();
+    out.innerHTML = kind === "ip" ? ipView(data) : kind === "mac" ? macView(data) : netView(data);
+  } catch (e) {
+    out.innerHTML = `<div class="error">❌ ${esc(String(e))}</div>`;
+  }
+}
+
+$("analyIpBtn")?.addEventListener("click", () => {
+  const v = ($("analyIp")?.value || "").trim();
+  if (!v) return;
+  runAnalysis("ip", "/api/analyze/ip?target=" + encodeURIComponent(v), "analyIpResult");
+});
+$("analyIp")?.addEventListener("keydown", (e) => { if (e.key === "Enter") $("analyIpBtn")?.click(); });
+$("analyMacBtn")?.addEventListener("click", () => {
+  const v = ($("analyMac")?.value || "").trim();
+  if (!v) return;
+  runAnalysis("mac", "/api/analyze/mac?mac=" + encodeURIComponent(v), "analyMacResult");
+});
+$("analyMac")?.addEventListener("keydown", (e) => { if (e.key === "Enter") $("analyMacBtn")?.click(); });
+$("analyNetBtn")?.addEventListener("click", () => runAnalysis("net", "/api/analyze/network", "analyNetResult"));
+
 function switchTab(name) {
   document.querySelectorAll('section[data-tab]').forEach(el => { el.hidden = el.dataset.tab !== name; });
   document.querySelectorAll('.tab').forEach(b => { b.classList.toggle('active', b.dataset.tab === name); });
@@ -2780,13 +3820,35 @@ class WebHandler(BaseHTTPRequestHandler):
                 "description": "Bouclier SOC — surveillance réseau 24/7",
                 "start_url": "/",
                 "display": "standalone",
-                "background_color": "#05070b",
-                "theme_color": "#0b1017",
+                "background_color": "#ffffff",
+                "theme_color": "#2563eb",
                 "icons": [{"src": icon, "sizes": "any", "type": "image/svg+xml"}],
             }
             body = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/manifest+json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(body)
+        elif path in ("/api/analyze/ip", "/api/analyze/mac", "/api/analyze/network"):
+            from urllib.parse import parse_qs, urlparse
+            qs = parse_qs(urlparse(self.path).query)
+            try:
+                if path == "/api/analyze/network":
+                    data = analyze_network(load_config())
+                elif path == "/api/analyze/mac":
+                    mac = (qs.get("mac") or qs.get("target") or [""])[0]
+                    data = analyze_mac(mac, online=True)
+                else:
+                    target = (qs.get("target") or qs.get("ip") or [""])[0]
+                    deep = (qs.get("deep") or ["1"])[0].lower() not in ("0", "false", "no")
+                    data = analyze_ip(target, deep=deep, online=True)
+                status = 200
+            except Exception as exc:
+                data = {"ok": False, "error": str(exc)}
+                status = 400
+            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()
             self.wfile.write(body)
         elif path == "/api/diagnostics":

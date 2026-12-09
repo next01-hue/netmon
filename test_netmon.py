@@ -3,6 +3,7 @@
 """Tests unitaires v4 — 100 % offline : TLS/TTL, classification, OUI, export
 (zéro réseau, zéro Telegram). Lance :  python3 test_netmon.py"""
 
+import ipaddress
 import tempfile
 import unittest
 from pathlib import Path
@@ -290,6 +291,41 @@ class TestRobustesse(IsolateFiles):
 
     def test_version(self):
         self.assertTrue(netmon.VERSION.startswith("5."))
+
+    def test_normalize_mac(self):
+        self.assertEqual("AA:BB:CC:DD:EE:FF", netmon.normalize_mac("aabb.ccdd.eeff"))
+        self.assertEqual("AA:BB:CC:DD:EE:FF", netmon.normalize_mac("aa-bb-cc-dd-ee-ff"))
+        with self.assertRaises(ValueError):
+            netmon.normalize_mac("pas une mac")
+
+    def test_mac_flags(self):
+        f = netmon.mac_flags("02:00:00:00:00:01")
+        self.assertTrue(f["locally_administered"])
+        self.assertFalse(f["multicast"])
+        self.assertTrue(f["randomized"])
+        self.assertTrue(netmon.mac_flags("01:00:5E:00:00:01")["multicast"])
+        self.assertTrue(netmon.mac_flags("FF:FF:FF:FF:FF:FF")["broadcast"])
+
+    def test_oui_lookup_offline(self):
+        vendor, source = netmon.oui_lookup("A4:50:46:12:34:56", online=False)
+        self.assertTrue(vendor)
+        self.assertIn(source, ("nmap-mac-prefixes", "oui-local", ""))
+
+    def test_analyze_mac_offline(self):
+        old = netmon.load_baseline
+        netmon.load_baseline = lambda: {}
+        try:
+            d = netmon.analyze_mac("A4:50:46:12:34:56", online=False)
+        finally:
+            netmon.load_baseline = old
+        self.assertTrue(d["ok"])
+        self.assertEqual("A4:50:46", d["oui"])
+        self.assertFalse(d["known"])
+
+    def test_interface_addresses_coherent(self):
+        for iface, ip, cidr in netmon.interface_addresses():
+            self.assertIn(ipaddress.ip_address(ip),
+                          ipaddress.ip_network(cidr, strict=False))
 
 
 if __name__ == "__main__":

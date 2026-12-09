@@ -128,6 +128,9 @@ curl -s http://127.0.0.1:8080/api/health
 | `/help` | liste des commandes |
 | `/status` | heure du dernier scan + nombre d'appareils en ligne |
 | `/diag` | diagnostic réseau : Wi-Fi, IP locale, cibles réellement scannées |
+| `/ip <ip\|domaine>` | analyse complète d'une IP (ports, services, web, TLS, whois) 🔬 |
+| `/mac <mac>` | analyse d'une adresse MAC (fabricant OUI, type, MAC aléatoire) 🔬 |
+| `/net` | analyse du réseau local (interfaces, passerelle, DNS, Wi-Fi, IP publique) 🔬 |
 | `/scan` | déclenche un scan immédiat (+ alertes habituelles) |
 | `/devices` | liste des appareils connus (baseline) + leurs alias |
 | `/name <ip> <nom>` | renomme un appareil (ex : `/name 192.168.1.42 TV salon`) |
@@ -182,13 +185,27 @@ Chaque appareil obtient un vrai dossier d'identité dans `devices.json` :
 
 ## 📊 Dashboard web
 
-Trois onglets simples :
+Quatre onglets simples :
 
 | Onglet | Contenu |
 |---|---|
 | 📡 **Vue d'ensemble** | stats clés, équipe SOC, niveau de menace, événements, plan d'action |
 | 🕵️ **Appareils** | liste complète (recherche, filtre, ajout), détail, édition, **suppression** |
 | 📈 **Activité** | graphique de présence, historique des scans, exports CSV/JSON |
+| 🔬 **Analyse** | analyse d'une IP/domaine, d'une MAC, ou vue complète du réseau |
+
+### 🔬 Outils d'analyse
+
+- **IP / domaine** : résolution DNS inverse, portée (privée/publique), latence,
+  scan des ports les plus courants avec versions de services, en-têtes et titre HTTP,
+  certificat TLS (sujet, émetteur, validité), géolocalisation + ASN, whois.
+- **MAC** : fabricant via la base OUI de nmap (**38 000+ préfixes**, hors ligne),
+  unicast/multicast, administration locale, détection de MAC aléatoire,
+  correspondance avec les appareils connus.
+- **Réseau** : interfaces et sous-réseaux, passerelle, serveurs DNS, état Wi-Fi,
+  IP publique et opérateur, nombre de préfixes OUI chargés.
+- Utilisable depuis le dashboard (onglet **Analyse**), l'API, ou Telegram
+  (`/ip`, `/mac`, `/net`). Les scans restent dans le réseau local sauf demande explicite.
 
 - L'onglet actif est **mémorisé** après rechargement.
 - Le dashboard se rafraîchit automatiquement et reste lisible sur mobile.
@@ -201,6 +218,9 @@ Trois onglets simples :
 | `/` | GET | dashboard |
 | `/api/state` | GET | appareils + historique |
 | `/api/diagnostics` | GET | interfaces, Wi-Fi, cibles du scan, présence de nmap |
+| `/api/analyze/ip?target=...` | GET | analyse IP/domaine : ports, services, HTTP, TLS, géoloc, whois |
+| `/api/analyze/mac?mac=...` | GET | analyse MAC : fabricant OUI, unicast/multicast, MAC aléatoire |
+| `/api/analyze/network` | GET | interfaces, passerelle, DNS, Wi-Fi, IP publique, voisins |
 | `/api/health` | GET | état du daemon |
 | `/api/version` | GET | nom + version |
 | `/api/events` | GET | 50 dernières alertes IDS |
@@ -236,7 +256,7 @@ Si `web.token` est configuré, ajoute `?token=<token>` à chaque URL.
 python3 test_netmon.py
 ```
 
-Les tests sont **100 % offline** (33 tests) : TTL/OS, classification, OUI, export,
+Les tests sont **100 % offline** (39 tests) : TTL/OS, classification, OUI, export,
 détections IDS, robustesse des fichiers et fusion de configuration.
 
 ## ⏰ Lancer au démarrage (Termux:Boot)
