@@ -25,6 +25,7 @@ dns.json
 
 # Sauvegardes locales de déploiement
 backup-*/
+*.bak-*
 
 # Python
 __pycache__/
