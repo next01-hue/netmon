@@ -136,7 +136,7 @@ curl -s http://127.0.0.1:8080/api/health
 | `/mac <mac>` | analyse d'une adresse MAC (fabricant OUI, type, MAC aléatoire) 🔬 |
 | `/net` | analyse du réseau local (interfaces, passerelle, DNS, Wi-Fi, IP publique) 🔬 |
 | `/detections` | scans adverses détectés par les ports-leurres **et** le trafic PCAPdroid, avec l'IP source 🕵️ |
-| `/pcap start\|stop` | active/désactive l'analyse passive PCAPdroid (export UDP) 📡 |
+| `/pcap start\|stop\|status` | active/désactive l'analyse passive PCAPdroid, ou affiche l'état réel (paquets reçus) 📡 |
 | `/scan` | déclenche un scan immédiat (+ alertes habituelles) |
 | `/devices` | liste des appareils connus (baseline) + leurs alias |
 | `/name <ip> <nom>` | renomme un appareil (ex : `/name 192.168.1.42 TV salon`) |
@@ -206,6 +206,18 @@ ports, même ceux qui ne touchent pas les leurres :
 4. Chaque scan détecté enregistre l'**IP source**, la cible et l'échantillon de
    ports, apparaît dans **Analyse → « 📡 Scans détectés (PCAPdroid) »**, et
    déclenche une alerte Telegram.
+
+5. **Comment savoir si c'est vraiment actif ?** Sous les boutons, un bandeau donne
+   l'état réel du collecteur :
+   - 🟢 **« Actif — le flux arrive »** : des paquets sont bien reçus (nombre + âge),
+     c'est la preuve que PCAPdroid exporte réellement vers netmon.
+   - 🟠 **« Collecteur en écoute — aucun paquet encore reçu »** : l'export ne marche
+     pas encore (popup VPN refusé, PCAPdroid pas lancé, mauvais port).
+   - 🟠 **« Plus de flux depuis N s »** : la capture s'est arrêtée.
+   - 🔴 **« Collecteur arrêté »** : netmon n'écoute pas (lance-le avec `--web`/`--bot`).
+
+   Le bandeau se rafraîchit tout seul toutes les 10 s. `/api/passive` exposera aussi
+   `collector.state` (`flowing`, `waiting`, `stale`, `off`) et `collector.installed`.
 
 - `pcapdroid.port` : port UDP local du collecteur (défaut `5123`).
 - `pcapdroid.api_key` : clé API PCAPdroid si tu en as défini une.

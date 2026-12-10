@@ -1631,7 +1631,7 @@ def bot_respond(config, chat_id, text):
             "/mac <mac> — analyse d'une adresse MAC (fabricant, type)\n"
             "/net — analyse du réseau local (interfaces, passerelle, DNS, Wi-Fi)\n"
             "/detections — scans adverses détectés (ports-leurres + PCAPdroid)\n"
-            "/pcap start|stop — active l'analyse passive via PCAPdroid\n"
+            "/pcap start|stop|status — active l'analyse passive via PCAPdroid\n"
             "/scan — lancer un scan immédiatement\n"
             "/devices — appareils connus\n"
             "/name <ip> <nom> — renommer un appareil (ex : /name 192.168.1.42 TV salon)\n"
@@ -1691,6 +1691,20 @@ def bot_respond(config, chat_id, text):
     elif cmd in ("/pcap", "/pcapdroid"):
         parts = text.split(maxsplit=1)
         action = (parts[1].strip().lower() if len(parts) > 1 else "start")
+        if action in ("status", "etat", "état"):
+            c = pcap_collector_status()
+            labels = {"flowing": "🟢 actif (flux reçu)",
+                      "waiting": "🟠 en écoute, aucun paquet",
+                      "stale": "🟠 flux interrompu",
+                      "off": "🔴 collecteur arrêté"}
+            send_telegram(config, (
+                "📡 <b>État PCAPdroid</b>\n"
+                f"{labels.get(c['state'], c['state'])}\n"
+                f"Paquets reçus : {c['packets']} · en-têtes : {c['headers']}\n"
+                + (f"Dernier paquet : il y a {c['age_sec']} s\n" if c.get('age_sec') is not None else "")
+                + f"Port : {c['port'] or '—'}"
+            ))
+            return
         if action in ("off", "stop", "arreter", "arrêter"):
             action = "stop"
         else:
@@ -2044,10 +2058,66 @@ _PASSIVE_STATE = {}
 _PASSIVE_LAST = {}
 _PASSIVE_LOCK = threading.Lock()
 _PCAP_STARTED = False
+_PCAP_STATS = {
+    "listening": False, "port": 0, "packets": 0, "bytes": 0,
+    "headers": 0, "last_seen": 0.0, "linktype": 0,
+    "error": "", "started_at": 0.0,
+}
+_PCAP_STATS_LOCK = threading.Lock()
+_INSTALLED_CACHE = {"ts": 0.0, "value": None}
 PASSIVE_WINDOW = 20
 PASSIVE_THRESHOLD = 15
 PCAP_LINKTYPE_ETHERNET = 1
 PCAP_LINKTYPE_RAW = 101
+
+
+def pcapdroid_installed():
+    """PCAPdroid est-il installé ? (mis en cache 60 s car `pm` est lent)."""
+    now = time.time()
+    cached = _INSTALLED_CACHE
+    if cached["value"] is not None and now - cached["ts"] < 60:
+        return cached["value"]
+    value = False
+    pm = shutil.which("pm") or "/system/bin/pm"
+    try:
+        res = subprocess.run([pm, "list", "packages", "com.emanuelef.remote_capture"],
+                             capture_output=True, text=True, timeout=6)
+        out = (res.stdout or "") + (res.stderr or "")
+        if res.returncode != 0 or "Operation not permitted" in out:
+            value = None  # pm bloqué (proot/Termux) → on ne sait pas
+        elif "com.emanuelef.remote_capture" in out:
+            value = True
+        else:
+            value = False
+    except Exception:
+        value = None  # inconnu (pm indisponible)
+    # On ne met en cache que les réponses fiables.
+    if value is not None:
+        cached["ts"] = now
+        cached["value"] = value
+    return value
+
+
+def pcap_collector_status():
+    """État réel du collecteur : écoute, paquets reçus, fraîcheur du flux."""
+    now = time.time()
+    with _PCAP_STATS_LOCK:
+        st = dict(_PCAP_STATS)
+    age = int(now - st["last_seen"]) if st["last_seen"] else None
+    if not st["listening"]:
+        state = "off"
+    elif st["last_seen"] and age is not None and age <= 30:
+        state = "flowing"          # des paquets arrivent → vraiment actif
+    elif st["last_seen"]:
+        state = "stale"            # ça a coulé puis plus rien
+    else:
+        state = "waiting"          # écoute mais aucun paquet reçu
+    st.update({
+        "state": state,
+        "age_sec": age,
+        "installed": pcapdroid_installed(),
+    })
+    return st
 
 
 def load_passive(limit=100):
@@ -2212,9 +2282,15 @@ def _pcap_collector_loop(config):
         sock.bind(("0.0.0.0", port))
     except OSError as exc:
         print(f"[!] Collecteur PCAPdroid port {port} indisponible : {exc}")
+        with _PCAP_STATS_LOCK:
+            _PCAP_STATS.update({"listening": False, "port": port,
+                                "error": str(exc)})
         sock.close()
         return
     print(f"[*] Collecteur PCAPdroid actif sur UDP {port}")
+    with _PCAP_STATS_LOCK:
+        _PCAP_STATS.update({"listening": True, "port": port, "error": "",
+                            "started_at": time.time()})
     header = None
     own = local_ipv4_addresses()
     own_ts = time.time()
@@ -2224,6 +2300,9 @@ def _pcap_collector_loop(config):
         except OSError:
             time.sleep(1)
             continue
+        with _PCAP_STATS_LOCK:
+            _PCAP_STATS["bytes"] += len(data)
+            _PCAP_STATS["last_seen"] = time.time()
         if time.time() - own_ts > 30:
             own = local_ipv4_addresses()
             own_ts = time.time()
@@ -2231,12 +2310,19 @@ def _pcap_collector_loop(config):
             header = _pcap_header(data)
             if header:
                 print(f"[*] PCAPdroid : en-tête PCAP reçu (linktype {header['network']})")
+                with _PCAP_STATS_LOCK:
+                    _PCAP_STATS["headers"] += 1
+                    _PCAP_STATS["linktype"] = header["network"]
             continue
         if data[:4] == b"\x0a\x0d\x0d\x0a":  # pcapng
+            with _PCAP_STATS_LOCK:
+                _PCAP_STATS["error"] = "pcapng non pris en charge (choisis le mode PCAP)"
             continue
         if header is None:
             header = {"endian": "<", "network": PCAP_LINKTYPE_RAW}
         for pkt in _pcap_records(data, header["endian"]):
+            with _PCAP_STATS_LOCK:
+                _PCAP_STATS["packets"] += 1
             _passive_observe(_parse_pcap_packet(pkt, header["network"]), config, own)
 
 
@@ -3020,6 +3106,7 @@ PAGE = """<!doctype html>
   .analy-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:14px; }
   .analy-card { border:1px solid var(--line); border-radius:14px; background:#fbfcfe; padding:14px; }
   .analy-card h3 { margin:0 0 10px; font-size:13px; font-weight:800; color:#0b1220; }
+  .pcap-status { font-size:12.5px; line-height:1.5; padding:9px 11px; border-radius:10px; background:#f1f5fb; border:1px solid var(--line); }
   .analy-card .toolbar { margin-bottom:10px; }
   .analy-card .toolbar input { flex:1; min-width:140px; }
   .analy-result { font-size:12px; line-height:1.55; color:var(--text); word-break:break-word; }
@@ -3477,6 +3564,7 @@ PAGE = """<!doctype html>
           <button class="btn" id="pcapStart" type="button">▶ Démarrer PCAPdroid</button>
           <button class="btn" id="pcapStop" type="button">■ Arrêter</button>
         </div>
+        <div id="pcapStatus" class="pcap-status" style="margin-bottom:10px"><span class="muted">Vérification…</span></div>
         <div id="passiveList" class="analy-result"><span class="muted">Chargement…</span></div>
       </div>
       <div class="analy-card">
@@ -3809,11 +3897,37 @@ async function loadHoneypot() {
 
 async function loadPassive() {
   const el = $("passiveList");
+  const st = $("pcapStatus");
   if (!el) return;
   try {
     const res = await fetch("/api/passive", { cache: "no-store" });
     const data = await res.json();
     const events = data.events || [];
+    const c = data.collector || {};
+    if (st) {
+      const dot = (color) => `<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${color};margin-right:6px"></span>`;
+      const installedNote = c.installed === true
+        ? ` <span class="muted">(PCAPdroid détecté ✅)</span>`
+        : c.installed === false
+          ? ` <span style="color:#b91c1c">⚠️ PCAPdroid ne semble pas installé.</span>`
+          : "";
+      let html;
+      if (c.state === "flowing") {
+        html = dot("#22c55e") + `<b>Actif — le flux arrive.</b> ${c.packets} paquets reçus, dernier il y a ${c.age_sec}s` +
+          ` <small class="muted">(en-têtes : ${c.headers}, linktype ${c.linktype})</small>`;
+      } else if (c.state === "waiting") {
+        html = dot("#f59e0b") + `<b>Collecteur en écoute — aucun paquet reçu pour l'instant.</b><br>` +
+          `Clique « Démarrer », puis <b>accepte le popup VPN de PCAPdroid</b>. ` +
+          `Si ce bandeau reste orange plus de 15 s, la capture ne s'exporte pas.${installedNote}`;
+      } else if (c.state === "stale") {
+        html = dot("#f59e0b") + `<b>Plus de flux depuis ${c.age_sec}s.</b> PCAPdroid a peut-être été arrêté (batterie, popup refusé).`;
+      } else if (c.state === "off") {
+        html = dot("#ef4444") + `<b>Collecteur arrêté.</b> ${c.error ? esc(c.error) : "Lance netmon avec --web/--bot."}`;
+      } else {
+        html = dot("#94a3b8") + `État inconnu.`;
+      }
+      st.innerHTML = html;
+    }
     if (!events.length) {
       el.innerHTML = `<div class="muted">Aucun scan passif détecté pour le moment. 🛡️</div>`;
       return;
@@ -3824,6 +3938,7 @@ async function loadPassive() {
       <small class="muted">${esc((e.ports || []).slice(0, 10).join(", "))}${(e.ports || []).length > 10 ? "…" : ""} · ${esc(e.count ?? 0)} ports</small></b>
     </div>`).join("");
   } catch (e) {
+    if (st) st.innerHTML = `<span class="muted">Statut indisponible (daemon injoignable).</span>`;
     el.innerHTML = `<div class="muted">Détection passive indisponible.</div>`;
   }
 }
@@ -3836,6 +3951,9 @@ async function pcapControl(action) {
   } catch (e) {
     alert("PCAPdroid injoignable : " + e.message);
   }
+  // Rafraîchit le statut après l'action (le flux met quelques secondes à venir).
+  setTimeout(loadPassive, 1500);
+  setTimeout(loadPassive, 5000);
 }
 
 $("hpRefresh")?.addEventListener("click", () => { renderScanOrigin(); loadHoneypot(); loadPassive(); });
@@ -4494,7 +4612,8 @@ class WebHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         elif path == "/api/passive":
             body = json.dumps(
-                {"ok": True, "events": load_passive(100)},
+                {"ok": True, "events": load_passive(100),
+                 "collector": pcap_collector_status()},
                 ensure_ascii=False,
             ).encode("utf-8")
             self.send_response(200)

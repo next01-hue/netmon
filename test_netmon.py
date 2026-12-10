@@ -398,6 +398,26 @@ class TestRobustesse(IsolateFiles):
         finally:
             netmon.PASSIVE_FILE = old
 
+    def test_pcap_collector_status(self):
+        import time as _t
+        with netmon._PCAP_STATS_LOCK:
+            old = dict(netmon._PCAP_STATS)
+            netmon._PCAP_STATS.update({"listening": True, "last_seen": _t.time(),
+                                       "packets": 5, "error": ""})
+        try:
+            st = netmon.pcap_collector_status()
+            self.assertEqual("flowing", st["state"])
+            with netmon._PCAP_STATS_LOCK:
+                netmon._PCAP_STATS.update({"last_seen": 0.0})
+            self.assertEqual("waiting", netmon.pcap_collector_status()["state"])
+            with netmon._PCAP_STATS_LOCK:
+                netmon._PCAP_STATS.update({"listening": False})
+            self.assertEqual("off", netmon.pcap_collector_status()["state"])
+        finally:
+            with netmon._PCAP_STATS_LOCK:
+                netmon._PCAP_STATS.clear()
+                netmon._PCAP_STATS.update(old)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
