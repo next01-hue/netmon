@@ -44,6 +44,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -1234,6 +1235,27 @@ def send_telegram(config, message):
         with urllib.request.urlopen(url, data=payload, timeout=15) as resp:
             resp.read()
         return True
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:300]
+        # 400 = souvent un « can't parse entities » : un alias, un hostname ou
+        # un nom d'appareil contient un caractère HTML. On renvoie le message
+        # en texte brut pour ne JAMAIS perdre une alerte.
+        if exc.code == 400:
+            plain = urllib.parse.urlencode(
+                {
+                    "chat_id": chat_id,
+                    "text": html.unescape(re.sub(r"<[^>]+>", "", message)),
+                }
+            ).encode()
+            try:
+                with urllib.request.urlopen(url, data=plain, timeout=15) as resp:
+                    resp.read()
+                print("[i] Telegram : HTML refusé, message renvoyé en texte brut.")
+                return True
+            except Exception as exc2:
+                print(f"[!] Erreur Telegram (repli texte) : {exc2}")
+        print(f"[!] Erreur Telegram : {exc} — {detail}")
+        return False
     except Exception as exc:
         print(f"[!] Erreur Telegram : {exc}")
         return False

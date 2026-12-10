@@ -6,6 +6,9 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+import io
+import urllib.error
 
 import netmon
 import report_image
@@ -160,6 +163,39 @@ class TestShieldWiring(unittest.TestCase):
             pkt["dport"] = port
             events += s.observe_packet(pkt)
         self.assertTrue(any(e["type"] == "port_scan" for e in events))
+
+
+class TestTelegramFallback(unittest.TestCase):
+    def test_html_400_is_retried_as_plain_text(self):
+        calls = []
+
+        class Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return b'{"ok": true}'
+
+        def fake_urlopen(url, data=None, timeout=None):
+            calls.append(data)
+            if len(calls) == 1:
+                body = io.BytesIO(b"can't parse entities")
+                self.addCleanup(body.close)
+                raise urllib.error.HTTPError(
+                    url, 400, "Bad Request", {}, body
+                )
+            return Resp()
+
+        cfg = {"telegram": {"bot_token": "1:x", "chat_id": "42"}}
+        with mock.patch.object(netmon.urllib.request, "urlopen", fake_urlopen):
+            ok = netmon.send_telegram(cfg, "<b>Alerte</b> appareil <TV>")
+        self.assertTrue(ok)
+        self.assertEqual(len(calls), 2)
+        self.assertIn(b"parse_mode", calls[0])
+        self.assertNotIn(b"parse_mode", calls[1])
 
 
 if __name__ == "__main__":
