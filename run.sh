@@ -54,7 +54,7 @@ while true; do
 
     fails=0
     while kill -0 "$pid" 2>/dev/null; do
-        sleep "$HEALTH_EVERY"
+        sleep "$HEALTH_EVERY" 9>&-
         kill -0 "$pid" 2>/dev/null || break
         if health_ok; then
             fails=0
