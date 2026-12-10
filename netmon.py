@@ -60,6 +60,8 @@ PORTS_FILE = BASE_DIR / "ports.json"
 GWSTATE_FILE = BASE_DIR / "gw.json"
 DNSSTATE_FILE = BASE_DIR / "dns.json"
 HONEYPOT_FILE = BASE_DIR / "honeypot.jsonl"
+PASSIVE_FILE = BASE_DIR / "passive.jsonl"
+PCAPDROID_COMPONENT = "com.emanuelef.remote_capture/.activities.CaptureCtrl"
 EXPORT_DIR = BASE_DIR / "export"
 
 # État partagé entre le daemon de scan et le bot Telegram
@@ -1628,7 +1630,8 @@ def bot_respond(config, chat_id, text):
             "/ip <ip|domaine> — analyse complète d'une IP\n"
             "/mac <mac> — analyse d'une adresse MAC (fabricant, type)\n"
             "/net — analyse du réseau local (interfaces, passerelle, DNS, Wi-Fi)\n"
-            "/detections — scans adverses détectés (ports-leurres)\n"
+            "/detections — scans adverses détectés (ports-leurres + PCAPdroid)\n"
+            "/pcap start|stop — active l'analyse passive via PCAPdroid\n"
             "/scan — lancer un scan immédiatement\n"
             "/devices — appareils connus\n"
             "/name <ip> <nom> — renommer un appareil (ex : /name 192.168.1.42 TV salon)\n"
@@ -1664,15 +1667,39 @@ def bot_respond(config, chat_id, text):
         ))
     elif cmd in ("/detections", "/scans", "/leurres"):
         events = load_honeypot(15)
-        if not events:
-            send_telegram(config, "🛡️ Aucun scan adverse détecté pour le moment.")
-        else:
+        passive = load_passive(10)
+        blocks = []
+        if events:
             lines = "\n".join(
                 f"• <code>{html.escape(str(e.get('ip')))}</code> · port "
                 f"{html.escape(str(e.get('port')))} · {html.escape(str(e.get('ts')))}"
                 for e in events
             )
-            send_telegram(config, f"🕵️ <b>Scans détectés ({len(events)})</b>\n{lines}")
+            blocks.append(f"🕵️ <b>Ports-leurres ({len(events)})</b>\n{lines}")
+        if passive:
+            lines = "\n".join(
+                f"• <code>{html.escape(str(e.get('ip')))}</code> → "
+                f"{html.escape(str(e.get('dst') or '?'))} · "
+                f"{e.get('count', 0)} ports · {html.escape(str(e.get('ts')))}"
+                for e in passive
+            )
+            blocks.append(f"📡 <b>Trafic PCAPdroid ({len(passive)})</b>\n{lines}")
+        if blocks:
+            send_telegram(config, "🕵️ <b>Scans détectés</b>\n\n" + "\n\n".join(blocks))
+        else:
+            send_telegram(config, "🛡️ Aucun scan adverse détecté pour le moment.")
+    elif cmd in ("/pcap", "/pcapdroid"):
+        parts = text.split(maxsplit=1)
+        action = (parts[1].strip().lower() if len(parts) > 1 else "start")
+        if action in ("off", "stop", "arreter", "arrêter"):
+            action = "stop"
+        else:
+            action = "start"
+        try:
+            pcapdroid_control(action, config)
+            send_telegram(config, "📡 PCAPdroid " + ("démarré (export UDP actif)." if action == "start" else "arrêté."))
+        except Exception as exc:
+            send_telegram(config, f"❌ PCAPdroid : {html.escape(str(exc))}")
     elif cmd in ("/ip", "/mac", "/net"):
         parts = text.split(maxsplit=1)
         arg = parts[1].strip() if len(parts) > 1 else ""
@@ -2009,6 +2036,246 @@ def start_honeypot(config):
             target=_honeypot_listener, args=(port, config, own), daemon=True
         ).start()
     _HONEYPOT_STARTED = True
+
+
+# ---------------------------------------------------------------- pcapdroid
+
+_PASSIVE_STATE = {}
+_PASSIVE_LAST = {}
+_PASSIVE_LOCK = threading.Lock()
+_PCAP_STARTED = False
+PASSIVE_WINDOW = 20
+PASSIVE_THRESHOLD = 15
+PCAP_LINKTYPE_ETHERNET = 1
+PCAP_LINKTYPE_RAW = 101
+
+
+def load_passive(limit=100):
+    """Derniers scans détectés dans le trafic PCAPdroid (récent d'abord)."""
+    if not PASSIVE_FILE.exists():
+        return []
+    try:
+        lines = PASSIVE_FILE.read_text(encoding="utf-8").splitlines()[-limit:]
+    except Exception:
+        return []
+    out = []
+    for line in lines:
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    out.reverse()
+    return out
+
+
+def append_passive(event):
+    try:
+        with PASSIVE_FILE.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+    except Exception as exc:
+        print(f"[!] PCAPdroid : écriture impossible ({exc})")
+
+
+def _pcap_header(data):
+    if len(data) != 24:
+        return None
+    if data[:4] == b"\xd4\xc3\xb2\xa1":
+        endian = "<"
+    elif data[:4] == b"\xa1\xb2\xc3\xd4":
+        endian = ">"
+    else:
+        return None
+    try:
+        _magic, _vmaj, _vmin, _tz, _sig, _snaplen, network = struct.unpack(
+            endian + "IHHiIII", data
+        )
+    except struct.error:
+        return None
+    return {"endian": endian, "network": network}
+
+
+def _pcap_records(data, endian):
+    off = 0
+    while off + 16 <= len(data):
+        try:
+            _ts_sec, _ts_usec, incl, _orig = struct.unpack(
+                endian + "IIII", data[off:off + 16]
+            )
+        except struct.error:
+            return
+        off += 16
+        if incl > len(data) - off:
+            return
+        yield data[off:off + incl]
+        off += incl
+
+
+def _parse_pcap_packet(pkt, linktype):
+    """Extrait (src, dst, sport, dport, flags) d'un paquet TCP, sinon None."""
+    if linktype == PCAP_LINKTYPE_ETHERNET:
+        if len(pkt) < 14:
+            return None
+        ethertype = struct.unpack("!H", pkt[12:14])[0]
+        off = 14
+        while ethertype == 0x8100 and len(pkt) >= off + 4:
+            ethertype = struct.unpack("!H", pkt[off + 2:off + 4])[0]
+            off += 4
+        if ethertype not in (0x0800, 0x86DD):
+            return None
+        ip = pkt[off:]
+    else:
+        ip = pkt
+    if not ip:
+        return None
+    version = ip[0] >> 4
+    if version == 4:
+        if len(ip) < 24:
+            return None
+        ihl = (ip[0] & 0x0F) * 4
+        if ihl < 20 or len(ip) < ihl + 14:
+            return None
+        proto = ip[9]
+        src = socket.inet_ntoa(ip[12:16])
+        dst = socket.inet_ntoa(ip[16:20])
+        l4 = ip[ihl:]
+    elif version == 6:
+        if len(ip) < 54:
+            return None
+        proto = ip[6]
+        src = socket.inet_ntop(socket.AF_INET6, ip[8:24])
+        dst = socket.inet_ntop(socket.AF_INET6, ip[24:40])
+        l4 = ip[40:]
+    else:
+        return None
+    if proto != 6:
+        return None
+    sport, dport = struct.unpack("!HH", l4[:4])
+    return {"src": src, "dst": dst, "sport": sport,
+            "dport": dport, "flags": l4[13]}
+
+
+def _passive_observe(pkt, config, own):
+    """Détecte un balayage de ports (beaucoup de SYN vers des ports distincts)."""
+    if not pkt:
+        return
+    flags = pkt["flags"]
+    if not (flags & 0x02) or (flags & 0x10):  # SYN sans ACK uniquement
+        return
+    src = pkt["src"]
+    if src.startswith("127.") or src in own:
+        return
+    now = time.time()
+    with _PASSIVE_LOCK:
+        st = _PASSIVE_STATE.setdefault(src, {"ports": {}, "targets": {}, "last": 0})
+        for port, seen in list(st["ports"].items()):
+            if now - seen > PASSIVE_WINDOW:
+                del st["ports"][port]
+        st["ports"].setdefault(pkt["dport"], now)
+        st["targets"][pkt["dst"]] = st["targets"].get(pkt["dst"], 0) + 1
+        st["last"] = now
+        if len(st["ports"]) < PASSIVE_THRESHOLD:
+            return
+        ports = sorted(st["ports"])[:25]
+        targets = list(st["targets"])
+        st["ports"].clear()
+        st["targets"].clear()
+        if now - _PASSIVE_LAST.get(src, 0) < 300:
+            return
+        _PASSIVE_LAST[src] = now
+    event = {
+        "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "ip": src,
+        "dst": targets[0] if targets else "",
+        "targets": targets[:5],
+        "ports": ports,
+        "count": len(ports),
+    }
+    append_passive(event)
+    print(f"[!] SCAN PASSIF depuis {src} → {event['dst']} ({len(ports)} ports)")
+    if (config.get("pcapdroid") or {}).get("alert", True):
+        sample = ", ".join(str(p) for p in ports[:10])
+        send_telegram(config, (
+            "📡 <b>Scan de ports détecté (PCAPdroid)</b>\n"
+            f"📍 Source : <code>{html.escape(src)}</code>\n"
+            f"🎯 Cible : <code>{html.escape(event['dst'])}</code>\n"
+            f"🔢 {len(ports)} ports balayés : {html.escape(sample)}…\n"
+            f"🕐 {event['ts']}"
+        ))
+
+
+def _pcap_collector_loop(config):
+    cfg = config.get("pcapdroid") or {}
+    port = int(cfg.get("port", 5123))
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind(("0.0.0.0", port))
+    except OSError as exc:
+        print(f"[!] Collecteur PCAPdroid port {port} indisponible : {exc}")
+        sock.close()
+        return
+    print(f"[*] Collecteur PCAPdroid actif sur UDP {port}")
+    header = None
+    own = local_ipv4_addresses()
+    own_ts = time.time()
+    while True:
+        try:
+            data, _addr = sock.recvfrom(65535)
+        except OSError:
+            time.sleep(1)
+            continue
+        if time.time() - own_ts > 30:
+            own = local_ipv4_addresses()
+            own_ts = time.time()
+        if len(data) == 24 and data[:4] in (b"\xd4\xc3\xb2\xa1", b"\xa1\xb2\xc3\xd4"):
+            header = _pcap_header(data)
+            if header:
+                print(f"[*] PCAPdroid : en-tête PCAP reçu (linktype {header['network']})")
+            continue
+        if data[:4] == b"\x0a\x0d\x0d\x0a":  # pcapng
+            continue
+        if header is None:
+            header = {"endian": "<", "network": PCAP_LINKTYPE_RAW}
+        for pkt in _pcap_records(data, header["endian"]):
+            _passive_observe(_parse_pcap_packet(pkt, header["network"]), config, own)
+
+
+def start_passive_capture(config):
+    """Écoute les paquets envoyés par PCAPdroid (mode UDP exporter)."""
+    global _PCAP_STARTED
+    cfg = config.get("pcapdroid") or {}
+    if not cfg.get("enabled", True) or _PCAP_STARTED:
+        return
+    threading.Thread(target=_pcap_collector_loop, args=(config,), daemon=True).start()
+    _PCAP_STARTED = True
+
+
+def pcapdroid_control(action, config):
+    """Démarre/arrête la capture PCAPdroid via son API d'Intents (am start)."""
+    cfg = config.get("pcapdroid") or {}
+    am = shutil.which("am") or "/system/bin/am"
+    if not shutil.which(am) and not Path(am).exists():
+        raise RuntimeError("commande `am` introuvable (Termux:API ou Android requis)")
+    cmd = [am, "start", "-e", "action", action]
+    api_key = str(cfg.get("api_key") or "").strip()
+    if api_key:
+        cmd += ["-e", "api_key", api_key]
+    if action == "start":
+        cmd += [
+            "-e", "pcap_dump_mode", "udp_exporter",
+            "-e", "collector_host", "127.0.0.1",
+            "-e", "collector_port", str(cfg.get("port", 5123)),
+        ]
+    cmd += ["-n", PCAPDROID_COMPONENT]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    except Exception as exc:
+        raise RuntimeError(f"am start a échoué : {exc}")
+    out = ((res.stdout or "") + (res.stderr or "")).strip()
+    low = out.lower()
+    if res.returncode != 0 or "error" in low or "exception" in low:
+        raise RuntimeError(out[:300] or f"am a renvoyé le code {res.returncode}")
+    return out
 
 
 # ---------------------------------------------------------------- analyse
@@ -3203,6 +3470,29 @@ PAGE = """<!doctype html>
         <div id="honeypotList" class="analy-result"><span class="muted">Chargement…</span></div>
       </div>
     </div>
+    <div class="analy-grid" style="margin-top:14px">
+      <div class="analy-card">
+        <h3>📡 Scans détectés dans le trafic (PCAPdroid)</h3>
+        <div class="analy-actions" style="margin-bottom:8px">
+          <button class="btn" id="pcapStart" type="button">▶ Démarrer PCAPdroid</button>
+          <button class="btn" id="pcapStop" type="button">■ Arrêter</button>
+        </div>
+        <div id="passiveList" class="analy-result"><span class="muted">Chargement…</span></div>
+      </div>
+      <div class="analy-card">
+        <h3>ℹ️ Comment activer l'analyse passive</h3>
+        <p class="muted" style="line-height:1.6">
+          Installe <b>PCAPdroid</b> (F-Droid / Play Store), puis clique sur
+          « Démarrer ». netmon configure PCAPdroid en <b>export UDP</b> vers ce
+          téléphone (port 5123) et analyse les paquets en temps réel pour repérer
+          les <b>balayages de ports</b> — même ceux qui ne touchent pas les leurres.
+        </p>
+        <p class="muted" style="line-height:1.6">
+          Prérequis : PCAPdroid installé, capture autorisée (VPN local). Sans PCAPdroid,
+          seule la détection par ports-leurres fonctionne.
+        </p>
+      </div>
+    </div>
     <p class="muted" style="margin-top:10px">💡 Les ports-leurres (<code>2323</code>, <code>4444</code>, <code>9999</code>, <code>12345</code>) ne servent à rien : si un appareil les contacte, c'est qu'il scanne le réseau. Son IP est enregistrée et une alerte Telegram est envoyée.</p>
   </section>
 
@@ -3517,7 +3807,40 @@ async function loadHoneypot() {
   }
 }
 
-$("hpRefresh")?.addEventListener("click", () => { renderScanOrigin(); loadHoneypot(); });
+async function loadPassive() {
+  const el = $("passiveList");
+  if (!el) return;
+  try {
+    const res = await fetch("/api/passive", { cache: "no-store" });
+    const data = await res.json();
+    const events = data.events || [];
+    if (!events.length) {
+      el.innerHTML = `<div class="muted">Aucun scan passif détecté pour le moment. 🛡️</div>`;
+      return;
+    }
+    el.innerHTML = events.map(e => `<div class="kv">
+      <span>${esc(e.ts)}</span>
+      <b><code>${esc(e.ip)}</code> → <code>${esc(e.dst || "—")}</code><br>
+      <small class="muted">${esc((e.ports || []).slice(0, 10).join(", "))}${(e.ports || []).length > 10 ? "…" : ""} · ${esc(e.count ?? 0)} ports</small></b>
+    </div>`).join("");
+  } catch (e) {
+    el.innerHTML = `<div class="muted">Détection passive indisponible.</div>`;
+  }
+}
+
+async function pcapControl(action) {
+  try {
+    const res = await fetch(`/api/pcapdroid/${action}`, { method: "POST" });
+    const data = await res.json();
+    if (!data.ok) alert("PCAPdroid : " + (data.error || "échec"));
+  } catch (e) {
+    alert("PCAPdroid injoignable : " + e.message);
+  }
+}
+
+$("hpRefresh")?.addEventListener("click", () => { renderScanOrigin(); loadHoneypot(); loadPassive(); });
+$("pcapStart")?.addEventListener("click", () => pcapControl("start"));
+$("pcapStop")?.addEventListener("click", () => pcapControl("stop"));
 
 function renderAll() {
   renderStats();
@@ -3842,6 +4165,7 @@ async function loadState() {
     renderAll();
     loadDiagnostics();
     loadHoneypot();
+    loadPassive();
   } catch (e) {
     console.error(e);
   }
@@ -4168,6 +4492,15 @@ class WebHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()
             self.wfile.write(body)
+        elif path == "/api/passive":
+            body = json.dumps(
+                {"ok": True, "events": load_passive(100)},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(body)
         elif path == "/api/diagnostics":
             body = json.dumps(
                 network_diagnostics(load_config()), ensure_ascii=False
@@ -4312,6 +4645,26 @@ class WebHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()
             self.wfile.write(json.dumps({"ok": True, "message": "Scan lancé en arrière-plan."}).encode("utf-8"))
+            return
+        if path in ("/api/pcapdroid/start", "/api/pcapdroid/stop"):
+            action = "start" if path.endswith("start") else "stop"
+            try:
+                config = load_config()
+                out = pcapdroid_control(action, config)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps(
+                    {"ok": True, "action": action, "detail": out},
+                    ensure_ascii=False,
+                ).encode("utf-8"))
+            except Exception as exc:
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps(
+                    {"ok": False, "error": str(exc)}, ensure_ascii=False
+                ).encode("utf-8"))
             return
         if path == "/api/device/update":
             try:
@@ -4593,6 +4946,10 @@ def main():
             start_honeypot(config)
         except Exception as exc:
             print(f"[!] Honeypot : {exc}")
+        try:
+            start_passive_capture(config)
+        except Exception as exc:
+            print(f"[!] PCAPdroid : {exc}")
 
     if web:
         start_web_server(config, foreground=not (daemon or args.bot))

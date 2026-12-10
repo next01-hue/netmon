@@ -67,6 +67,8 @@ bash install.sh
 - `ids` : détections IDS (ports suspects, `rescan_every`, `gateway_watch`, `dns_watch`).
 - `honeypot` : ports-leurres anti-scan. `enabled` (défaut `true`), `ports`
   (`[2323, 4444, 9999, 12345]`), `alert` (alerte Telegram, défaut `true`).
+- `pcapdroid` : analyse passive via PCAPdroid (sans root). `enabled`, `port`
+  (UDP local, défaut `5123`), `api_key`, `alert`.
 - `port_scan.args` : options nmap. `--top-ports 100` = les 100 ports les plus courants,
   avec détection de service/version (`-sV`). Pour un scan complet : `["-sV", "-p", "1-65535"]`.
 - `web.token` : si renseigné, le dashboard et l'API exigent `?token=...`
@@ -133,7 +135,8 @@ curl -s http://127.0.0.1:8080/api/health
 | `/ip <ip\|domaine>` | analyse complète d'une IP (ports, services, web, TLS, whois) 🔬 |
 | `/mac <mac>` | analyse d'une adresse MAC (fabricant OUI, type, MAC aléatoire) 🔬 |
 | `/net` | analyse du réseau local (interfaces, passerelle, DNS, Wi-Fi, IP publique) 🔬 |
-| `/detections` | scans adverses détectés par les ports-leurres, avec l'IP source 🕵️ |
+| `/detections` | scans adverses détectés par les ports-leurres **et** le trafic PCAPdroid, avec l'IP source 🕵️ |
+| `/pcap start\|stop` | active/désactive l'analyse passive PCAPdroid (export UDP) 📡 |
 | `/scan` | déclenche un scan immédiat (+ alertes habituelles) |
 | `/devices` | liste des appareils connus (baseline) + leurs alias |
 | `/name <ip> <nom>` | renomme un appareil (ex : `/name 192.168.1.42 TV salon`) |
@@ -186,8 +189,32 @@ classique « alerte → investigation → triage ».
   alerte Telegram (`/detections` pour la liste).
 - **Limite honnête** : sans root, Android ne laisse pas capturer tout le trafic
   (pas de `tcpdump`, ARP restreint). On détecte donc les scans qui touchent les
-  ports-leurres, avec l'**IP** mais pas toujours la MAC. Pour une capture complète,
-  il faut une app de type VPN-capture (ex. PcapDroid) ou un téléphone rooté.
+  ports-leurres, avec l'**IP** mais pas toujours la MAC.
+
+## 📡 Analyse passive via PCAPdroid (sans root)
+
+PCAPdroid simule un VPN local pour capturer le trafic sans root. netmon peut s'y
+brancher pour **voir tous les paquets** et détecter n'importe quel balayage de
+ports, même ceux qui ne touchent pas les leurres :
+
+1. Installe **PCAPdroid** (F-Droid / Play Store).
+2. Dans l'onglet **Analyse** du dashboard, clique sur **▶ Démarrer PCAPdroid**
+   (ou envoie `/pcap start` sur Telegram). netmon pilote PCAPdroid via son API
+   d'Intents (`am start … CaptureCtrl`) en mode **export UDP** vers `127.0.0.1:5123`.
+3. netmon écoute ce flux UDP, décode les paquets (Ethernet/RAW, IPv4/IPv6, TCP)
+   et repère les scans : **beaucoup de SYN vers des ports distincts en peu de temps**.
+4. Chaque scan détecté enregistre l'**IP source**, la cible et l'échantillon de
+   ports, apparaît dans **Analyse → « 📡 Scans détectés (PCAPdroid) »**, et
+   déclenche une alerte Telegram.
+
+- `pcapdroid.port` : port UDP local du collecteur (défaut `5123`).
+- `pcapdroid.api_key` : clé API PCAPdroid si tu en as défini une.
+- `pcapdroid.alert` : alerte Telegram (défaut `true`).
+- `/detections` liste à la fois les coups sur les leurres **et** les scans passifs.
+
+C'est la façon la plus proche de « la même chose que PCAPdroid directement dans
+netmon » : PCAPdroid capture, netmon analyse, corrèle et alerte. La MAC reste
+parfois indisponible (IP seulement) selon le type de trafic.
 
 ## 🕵️ Dossiers enrichis
 
@@ -241,6 +268,8 @@ Cinq onglets simples :
 | `/api/analyze/mac?mac=...` | GET | analyse MAC : fabricant OUI, unicast/multicast, MAC aléatoire |
 | `/api/analyze/network` | GET | interfaces, passerelle, DNS, Wi-Fi, IP publique, voisins |
 | `/api/honeypot` | GET | scans adverses détectés par les ports-leurres |
+| `/api/passive` | GET | scans détectés dans le trafic PCAPdroid |
+| `/api/pcapdroid/start`\|`stop` | POST | démarre/arrête la capture PCAPdroid (export UDP) |
 | `/api/health` | GET | état du daemon |
 | `/api/version` | GET | nom + version |
 | `/api/events` | GET | 50 dernières alertes IDS |

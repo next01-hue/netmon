@@ -355,6 +355,49 @@ class TestRobustesse(IsolateFiles):
         finally:
             netmon.HONEYPOT_FILE = old
 
+    def test_pcap_header(self):
+        import struct
+        hdr = struct.pack("<IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 101)
+        parsed = netmon._pcap_header(hdr)
+        self.assertIsNotNone(parsed)
+        self.assertEqual("<", parsed["endian"])
+        self.assertEqual(101, parsed["network"])
+        self.assertIsNone(netmon._pcap_header(b"x" * 24))
+
+    def test_parse_pcap_tcp_packet(self):
+        import struct, socket as sk
+        # Ethernet + IPv4 + TCP (SYN) 192.168.1.50:5555 -> 192.168.1.71:80
+        eth = b"\xff" * 6 + b"\x11" * 6 + struct.pack("!H", 0x0800)
+        ip = bytearray(20)
+        ip[0] = 0x45
+        ip[9] = 6  # TCP
+        ip[12:16] = sk.inet_aton("192.168.1.50")
+        ip[16:20] = sk.inet_aton("192.168.1.71")
+        tcp = bytearray(20)
+        struct.pack_into("!HH", tcp, 0, 5555, 80)
+        tcp[13] = 0x02  # SYN
+        pkt = eth + bytes(ip) + bytes(tcp)
+        p = netmon._parse_pcap_packet(pkt, netmon.PCAP_LINKTYPE_ETHERNET)
+        self.assertEqual("192.168.1.50", p["src"])
+        self.assertEqual("192.168.1.71", p["dst"])
+        self.assertEqual(80, p["dport"])
+        self.assertTrue(p["flags"] & 0x02)
+        self.assertIsNone(netmon._parse_pcap_packet(b"\x00" * 10,
+                                                     netmon.PCAP_LINKTYPE_ETHERNET))
+
+    def test_passive_append_et_load(self):
+        old = netmon.PASSIVE_FILE
+        netmon.PASSIVE_FILE = Path(self.tmp.name) / "passive.jsonl"
+        try:
+            netmon.append_passive({"ts": "t1", "ip": "192.168.1.9",
+                                   "dst": "192.168.1.1", "ports": [1, 2],
+                                   "count": 2})
+            events = netmon.load_passive(10)
+            self.assertEqual(1, len(events))
+            self.assertEqual("192.168.1.9", events[0]["ip"])
+        finally:
+            netmon.PASSIVE_FILE = old
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
