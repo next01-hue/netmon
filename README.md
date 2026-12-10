@@ -14,6 +14,9 @@ Il fonctionne aussi bien en Wi-Fi qu'en LTE, et expose un dashboard web animé.
 - ✅ (v5) **Bouclier SOC** : IP/MAC changées, port fermé, DNS détourné, passerelle changée, digest quotidien
 - ✅ (v5.2) Dashboard à onglets : **Vue d'ensemble / Appareils / Activité**, mémorisation de l'onglet
 - ✅ (v5.3) Logo radar SVG, favicon, PWA, token d'accès optionnel, suppression d'appareil, API `/api/version` et `/api/events`
+- ✅ (v5.4) **Bouclier heuristique 24/7** : scan de ports, flags TCP exotiques, beaconing/C2, tunneling DNS, ARP-spoof, rogue DHCP, MAC aléatoires… (`shield.py`)
+- ✅ (v5.4) **Image de synthèse** du scan dans les notifications Telegram (PNG pur stdlib, sans Pillow)
+- ✅ (v5.4) Superviseur `run.sh` avec **health-watchdog** (relance si le daemon se fige)
 
 ---
 
@@ -73,6 +76,12 @@ bash install.sh
   avec détection de service/version (`-sV`). Pour un scan complet : `["-sV", "-p", "1-65535"]`.
 - `web.token` : si renseigné, le dashboard et l'API exigent `?token=...`
   (ou l'en-tête `X-Auth-Token`).
+- `shield` : bouclier heuristique 24/7 (voir la section dédiée). `enabled`,
+  `alert` (Telegram), seuils (`scan_ports`, `beacon_min_hits`, `dns_label_max`,
+  `arp_gratuitous_max`, `cooldown`…). Tout est optionnel : les valeurs par défaut
+  sont sûres.
+- `soc.image` : génère une **image PNG de synthèse** jointe au digest quotidien
+  (et aux rapports Telegram) — aucun paquet externe requis.
 
 Un modèle complet est fourni dans `config.example.json`.
 
@@ -82,6 +91,7 @@ Un modèle complet est fourni dans `config.example.json`.
 python3 netmon.py --version         # version
 python3 netmon.py --status          # résumé console (appareils, dernier scan, alertes)
 python3 netmon.py --events          # dernières alertes IDS
+python3 netmon.py --threats         # dernières menaces du bouclier heuristique
 python3 netmon.py --export csv      # exporte la base en CSV (json possible)
 python3 netmon.py --test-telegram   # vérifier la connexion Telegram
 python3 netmon.py --baseline        # enregistrer tes appareils actuels comme norme
@@ -104,6 +114,10 @@ setsid nohup ./run.sh >/dev/null 2>&1 & disown
 
 `run.sh` relance netmon automatiquement s'il s'arrête, active `termux-wake-lock`
 (empêche Android de geler le processus) et fait tourner `netmon.log` (max ~2 Mo).
+Il embarque aussi un **health-watchdog** : toutes les 60 s il interroge
+`/api/health` ; après 3 échecs consécutifs (thread gelé par Android, deadlock…)
+il tue le processus et le relance. Réglages : `NETMON_HEALTH_EVERY` (secondes)
+et `NETMON_WEB_PORT`.
 
 Sans superviseur :
 
@@ -143,6 +157,8 @@ curl -s http://127.0.0.1:8080/api/health
 | `/unknown` | appareils détectés lors du dernier scan |
 | `/recent` | les 5 derniers scans |
 | `/events` | dernières alertes IDS |
+| `/threats` | dernières menaces du bouclier heuristique 🧠 |
+| `/shield` | état du bouclier (paquets observés, détecteurs, menaces) 🛡️ |
 | `/info <ip>` | dossier détaillé d'un appareil 🕵️ |
 | `/export [json]` | base envoyée en document : CSV (défaut) ou JSON |
 | `/digest` | digest quotidien SOC : résumé scans + alertes critiques |
@@ -176,6 +192,43 @@ Au-delà des **nouveaux appareils**, netmon surveille les comportements anormaux
 service que tu installes toi-même), tu **vérifies** l'événement puis tu effaces la
 baseline concernée (`rm ports.json` → le prochain scan la recrée). C'est le cycle IDS
 classique « alerte → investigation → triage ».
+
+## 🧠 Bouclier heuristique 24/7 (`shield.py`)
+
+Le bouclier est un **moteur de détection autonome** branché sur les scans nmap et
+sur le flux PCAPdroid. Il cherche les intrusions **discrètes** qu'un simple diff
+d'appareils ne voit pas. Chaque détection est horodatée, écrite dans
+`threats.jsonl` (borné à 1000 lignes), visible dans l'onglet **🛡️ Bouclier** du
+dashboard, via `/threats` et via `python3 netmon.py --threats`.
+
+| Détecteur | Ce qu'il repère | Niveau |
+|---|---|---|
+| `port_scan` | balayage vertical **et horizontal** (une IP → N ports, ou N IP du LAN → même port) | WARN/CRIT |
+| `exotic_flags` | paquets TCP NULL / FIN / XMAS sans poignée de main — signature de scan furtif | CRIT |
+| `flow_spike` | explosion du nombre de flux sortants d'un hôte (exfiltration, ver) | WARN |
+| `dns_tunnel` | noms DNS anormalement longs ou à forte entropie (données encodées) | CRIT |
+| `beaconing` | connexions régulières vers la même destination (C2, malware « téléphone maison ») | WARN |
+| `arp_spoof` / `gratuitous_arp` | usurpation de passerelle ou rafale d'ARP non sollicités (MITM) | CRIT |
+| `rogue_dhcp` | serveur DHCP inconnu sur le LAN (détournement de passerelle/DNS) | CRIT |
+| `mac_burst` | trop de MAC inédites en peu de temps (randomisation, balayage furtif) | WARN |
+| `ttl_drift` / `hostname_change` | changement d'OS ou de nom d'hôte d'un appareil connu | WARN |
+| `mdns_recon` / `ssdp_recon` | énumération mDNS/SSDP (reconnaissance d'appareils) | INFO/WARN |
+| `new_endpoint` | nouvel endpoint externe inattendu (première sortie vers Internet) | INFO |
+
+Principes de conception :
+
+- **Anti-bruit** : chaque type a un `cooldown` (15 min par défaut) et un seuil
+  configurable ; les évènements redondants sont fusionnés.
+- **Deux sources** : les scans nmap alimentent les détecteurs « appareils »
+  (MAC/TTL/hostname) ; PCAPdroid alimente les détecteurs « paquets » (ports, DNS,
+  ARP, DHCP, flags).
+- **Aucune dépendance** : heuristiques pures Python, pas de règles à télécharger,
+  pas de root. C'est volontairement « Suricata-like » mais adapté au mobile.
+- **Diagnostic** : `python3 shield.py --demo` rejoue un scénario d'attaque complet.
+
+> ⚠️ Un IDS heuristique **complète** la supervision, il ne la remplace pas : il peut
+> produire des faux positifs (un objet connecté bavard, une appli qui « beacon »).
+> Vérifie toujours l'appareil concerné avant de conclure.
 
 ## 🧭 Origine des scans & ports-leurres
 
@@ -314,11 +367,12 @@ Si `web.token` est configuré, ajoute `?token=<token>` à chaque URL.
 ## 🧪 Tests
 
 ```bash
-python3 test_netmon.py
+python3 -m unittest test_netmon test_shield test_integration
 ```
 
-Les tests sont **100 % offline** (39 tests) : TTL/OS, classification, OUI, export,
-détections IDS, robustesse des fichiers et fusion de configuration.
+Les tests sont **100 % offline** et sans dépendance (79 tests) : TTL/OS,
+classification, OUI, export, détections IDS, bouclier (scan, DNS, beaconing, ARP…),
+décodage ARP/DNS/DHCP, journal des menaces, rendu PNG et fusion de configuration.
 
 ## ⏰ Lancer au démarrage (Termux:Boot)
 
@@ -343,8 +397,9 @@ chmod +x ~/.termux/boot/netmon.sh
 - [x] Export CSV / JSON + graphique de présence
 - [x] Bouclier SOC : anomalies, digest, escalade CRIT, multi-réseaux
 - [x] Dashboard à onglets, logo, PWA, token d'accès
-- [ ] Capture d'écran / image du scan dans les notifications
-- [ ] Détection d'intrusion par analyse de paquets (Suricata-like)
+- [x] Capture d'écran / image du scan dans les notifications (`report_image.py`)
+- [x] Détection d'intrusion par analyse de paquets (Suricata-like, `shield.py`)
+- [x] Bouclier heuristique discret : beaconing, DNS tunnel, flags TCP, ARP/DHCP
 
 ---
 Projet éducatif — apprendre la cybersécurité défensive sur mobile. 🐍

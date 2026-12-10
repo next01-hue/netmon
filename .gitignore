@@ -15,3 +15,6 @@ aliases.json
 ports.json
 gw.json
 netmon.log
+threats.jsonl
+dns.json
+.run.lock

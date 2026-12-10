@@ -22,7 +22,25 @@
   },
   "soc": {
     "enabled": true,
-    "digest_hour": 8
+    "digest_hour": 8,
+    "image": true
+  },
+  "shield": {
+    "enabled": true,
+    "scan_ports": 25,
+    "scan_targets": 10,
+    "flow_window": 60,
+    "max_flows_per_src": 300,
+    "beacon_min_hits": 8,
+    "beacon_min_gap": 15,
+    "beacon_jitter": 0.3,
+    "dns_label_max": 30,
+    "dns_name_max": 60,
+    "arp_gratuitous_max": 6,
+    "ttl_tolerance": 10,
+    "new_mac_burst": 4,
+    "cooldown": 900,
+    "alert": true
   },
   "port_scan": {
     "enabled": true,

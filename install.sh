@@ -16,7 +16,7 @@ if [ ! -f config.json ]; then
     echo "[i] config.json créé — ouvre-le et renseigne Telegram + ton réseau."
 fi
 
-chmod +x netmon.py
+chmod +x netmon.py run.sh
 
 echo ""
 echo "✅ Installation terminée !"

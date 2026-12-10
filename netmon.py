@@ -51,6 +51,9 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import report_image
+import shield as shield_mod
+
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "config.json"
 BASELINE_FILE = BASE_DIR / "devices.json"
@@ -61,6 +64,7 @@ GWSTATE_FILE = BASE_DIR / "gw.json"
 DNSSTATE_FILE = BASE_DIR / "dns.json"
 HONEYPOT_FILE = BASE_DIR / "honeypot.jsonl"
 PASSIVE_FILE = BASE_DIR / "passive.jsonl"
+THREATS_FILE = BASE_DIR / "threats.jsonl"
 PCAPDROID_COMPONENT = "com.emanuelef.remote_capture/.activities.CaptureCtrl"
 EXPORT_DIR = BASE_DIR / "export"
 
@@ -72,8 +76,14 @@ SCAN_CYCLE = 0  # compteur de cycles pour l'IDS
 LAST_ALERTS = {}  # clé d'alerte → ts (epoch) pour le cooldown anti-doublon
 LAST_DIGEST = {"day": ""}  # date du dernier digest envoyé (YYYY-MM-DD)
 ALERT_COOLDOWN = 3600  # secondes entre deux répétitions de la même alerte
-VERSION = "5.3"
+VERSION = "5.4"
 MAX_HISTORY = 500  # lignes max conservées dans history.jsonl
+MAX_THREATS = 1000  # lignes max conservées dans threats.jsonl
+
+# Bouclier heuristique (shield.py) : instance unique, créée à la demande.
+SHIELD = None
+_SHIELD_LOCK = threading.Lock()
+_ALERT_LOCK = threading.Lock()
 
 # ---------------------------------------------------------------- config
 
@@ -90,7 +100,24 @@ DEFAULT_CONFIG = {
             "suspicious_ports": [21, 23, 445, 3389, 5555, 5060],
             "timeout_sec": 120,
             "known_scan_args": ["-sT", "--top-ports", "100"]},
-    "soc": {"enabled": True, "digest_hour": 8},
+    "soc": {"enabled": True, "digest_hour": 8, "image": True},
+    "shield": {
+        "enabled": True,
+        "scan_ports": 25,
+        "scan_targets": 10,
+        "flow_window": 60,
+        "max_flows_per_src": 300,
+        "beacon_min_hits": 8,
+        "beacon_min_gap": 15,
+        "beacon_jitter": 0.30,
+        "dns_label_max": 30,
+        "dns_name_max": 60,
+        "arp_gratuitous_max": 6,
+        "ttl_tolerance": 10,
+        "new_mac_burst": 4,
+        "cooldown": 900,
+        "alert": True,
+    },
     "port_scan": {"enabled": True, "args": ["-sV", "--top-ports", "100"],
                   "timeout_sec": 120},
     "web": {"port": 8080, "bind": "0.0.0.0", "token": ""},
@@ -155,15 +182,32 @@ def save_baseline(devices):
     )
 
 
+_ALIAS_CACHE = {"mtime": None, "data": {}}
+
+
 def load_aliases():
-    """Alias lisibles des appareils : {mac: "TV du salon", ...}."""
-    return _load_json(ALIAS_FILE, {})
+    """Alias lisibles des appareils : {mac: "TV du salon", ...}.
+
+    Mis en cache sur la date de modification : `alias_of()` est appelé dans
+    des boucles (une par appareil), relire le fichier à chaque fois coûtait cher.
+    """
+    try:
+        mtime = ALIAS_FILE.stat().st_mtime
+    except OSError:
+        _ALIAS_CACHE["mtime"] = None
+        return {}
+    if _ALIAS_CACHE["mtime"] == mtime:
+        return _ALIAS_CACHE["data"]
+    data = _load_json(ALIAS_FILE, {})
+    _ALIAS_CACHE.update(mtime=mtime, data=data)
+    return data
 
 
 def save_aliases(aliases):
     atomic_write_text(
         ALIAS_FILE, json.dumps(aliases, indent=2, ensure_ascii=False)
     )
+    _ALIAS_CACHE.update(mtime=None, data={})
 
 
 def alias_of(mac):
@@ -199,6 +243,77 @@ def load_history(limit=200):
             continue
     out.reverse()  # plus récent en premier
     return out
+
+
+# ---------------------------------------------------------------- bouclier
+
+
+def get_shield(config=None):
+    """Instance unique du bouclier heuristique (configurée à la création)."""
+    global SHIELD
+    if SHIELD is None:
+        with _SHIELD_LOCK:
+            if SHIELD is None:
+                cfg = (config or {}).get("shield") or {}
+                SHIELD = shield_mod.Shield(cfg)
+    return SHIELD
+
+
+def _bound_jsonl(path, line, max_lines):
+    """Ajoute une ligne JSON et borne le fichier (rotation simple)."""
+    with Path(path).open("a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+    try:
+        if Path(path).stat().st_size > 1_000_000:
+            lines = Path(path).read_text(encoding="utf-8").splitlines()
+            if len(lines) > max_lines:
+                atomic_write_text(path, "\n".join(lines[-max_lines:]) + "\n")
+    except Exception:
+        pass
+
+
+def append_threat(event):
+    """Persiste un évènement du bouclier dans threats.jsonl."""
+    _bound_jsonl(THREATS_FILE, json.dumps(event, ensure_ascii=False), MAX_THREATS)
+
+
+def load_threats(limit=100):
+    """Derniers évènements du bouclier (récent d'abord)."""
+    if not THREATS_FILE.exists():
+        return []
+    try:
+        lines = THREATS_FILE.read_text(encoding="utf-8").splitlines()[-limit:]
+    except Exception:
+        return []
+    out = []
+    for line in lines:
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    out.reverse()
+    return out
+
+
+def handle_threat(config, event, source="bouclier"):
+    """Persiste, journalise et notifie un évènement produit par le bouclier."""
+    event = dict(event)
+    event.setdefault("ts", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    event.setdefault("source", source)
+    append_threat(event)
+    icon = "🔴" if event.get("level") == "CRIT" else (
+        "🟠" if event.get("level") == "WARN" else "🔵")
+    print(f"  🧠 {source} [{event.get('level')}] {event.get('msg')}")
+    if not (config.get("shield") or {}).get("alert", True):
+        return
+    message = (
+        f"🧠 <b>Bouclier netmon</b>\n"
+        f"{icon} <b>{html.escape(str(event.get('level')))}</b> — "
+        f"{html.escape(str(event.get('msg')))}"
+    )
+    send_telegram(config, message)
+    if event.get("level") == "CRIT":
+        android_notify("netmon — menace détectée", message)
 
 
 # ---------------------------------------------------------------- scan
@@ -795,10 +910,11 @@ def alert_fresh(key, cooldown=ALERT_COOLDOWN, force=False):
     `force=True` pour les CRIT : l'alerte est toujours rejouée (escalade SOC).
     """
     now = time.time()
-    last = LAST_ALERTS.get(key, 0.0)
-    if not force and now - last < cooldown:
-        return False
-    LAST_ALERTS[key] = now
+    with _ALERT_LOCK:
+        last = LAST_ALERTS.get(key, 0.0)
+        if not force and now - last < cooldown:
+            return False
+        LAST_ALERTS[key] = now
     return True
 
 
@@ -1158,6 +1274,63 @@ def send_telegram_document(config, path, caption=""):
 
 
 
+def send_telegram_photo(config, path, caption=""):
+    """Envoie une image PNG au chat Telegram (multipart/form-data, stdlib)."""
+    t = config.get("telegram", {})
+    if not t.get("bot_token") or not t.get("chat_id"):
+        print("[i] Telegram non configuré — image non envoyée :", path)
+        return False
+    boundary = f"----netmon{uuid.uuid4().hex}"
+    parts = []
+    for key, value in (("chat_id", t["chat_id"]), ("caption", caption)):
+        parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; "
+            f"name=\"{key}\"\r\n\r\n{value}\r\n".encode()
+        )
+    parts.append(
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; "
+        f"filename=\"{path.name}\"\r\nContent-Type: image/png\r\n\r\n".encode()
+    )
+    parts.append(path.read_bytes() + f"\r\n--{boundary}--\r\n".encode())
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{t['bot_token']}/sendPhoto",
+        data=b"".join(parts),
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+            return bool(result.get("ok"))
+    except Exception as exc:
+        print(f"[!] Envoi image Telegram : {exc}")
+        return False
+
+
+def maybe_send_report(config, new_count=0, alerts=0, caption=""):
+    """Génère la synthèse PNG et l'envoie sur Telegram (si activé)."""
+    if not (config.get("soc") or {}).get("image", True):
+        return None
+    try:
+        history = [h.get("online", 0) for h in reversed(load_history(30))]
+        path = EXPORT_DIR / "report.png"
+        EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+        report_image.render_report(path, {
+            "ts": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "online": LAST_STATE.get("online", 0),
+            "new": new_count,
+            "alerts": alerts,
+            "threats": len(load_threats(200)),
+            "history": history,
+            "shield": bool((config.get("shield") or {}).get("enabled", True)),
+        })
+        send_telegram_photo(config, path, caption or "🖼️ Synthèse netmon")
+        return path
+    except Exception as exc:
+        print(f"[!] Synthèse image : {exc}")
+        return None
+
+
 def android_notify(title, content):
     """Notification native Android via Termux:API (silencieux si absent)."""
     binary = shutil.which("termux-notification") or "/data/data/com.termux/files/usr/bin/termux-notification"
@@ -1324,6 +1497,12 @@ def _scan_once(config, baseline, network, trigger="auto"):
         ids_check_dns(config, ids_events)
         ids_check_known_changes(config, current, baseline, ids_events)
 
+    # Bouclier : empreinte des appareils (MAC aléatoire, TTL, hostname...)
+    try:
+        ids_events.extend(get_shield(config).observe_devices(current, baseline))
+    except Exception as exc:
+        print(f"[!] Bouclier (appareils) : {exc}")
+
     if new_devices:
         lines = "\n".join(describe(mac, info) for mac, info in new_devices.items())
         messages.append(f"🚨 <b>Nouveaux appareils sur le réseau</b>\n{lines}")
@@ -1423,6 +1602,7 @@ def _scan_once(config, baseline, network, trigger="auto"):
         icon = "🔴" if ev["level"] == "CRIT" else "🟠"
         print(f"  ⚠️ IDS [{ev['level']}] {ev['msg']}")
         messages.append(f"🛡️ <b>netmon IDS</b>\n{icon} <b>{ev['level']}</b> — {ev['msg']}")
+        append_threat({**ev, "ts": history_entry["ts"], "source": "scan"})
 
     append_history(history_entry)
 
@@ -1447,6 +1627,13 @@ def _scan_once(config, baseline, network, trigger="auto"):
 
     LAST_STATE.update(ts=history_entry["ts"], online=len(current))
     print(f"[*] Baseline mise à jour ({time.strftime('%H:%M:%S')}).")
+    if (new_devices or any(ev.get("level") == "CRIT" for ev in ids_events)) \
+            and alert_fresh("report:image", cooldown=1800):
+        maybe_send_report(
+            config, len(new_devices), len(ids_events),
+            caption=(f"🖼️ {len(current)} en ligne · {len(new_devices)} nouveau(x) "
+                     f"· {len(ids_events)} alerte(s)"),
+        )
     return current
 
 
@@ -1463,6 +1650,7 @@ def compose_daily_digest(config):
         f"🕐 Scans enregistrés : {len(scans)}",
         f"📱 Nouveaux appareils détectés (historique) : {len(news)}",
         f"🛡️ Alertes IDS : {len(events)} (🔴 {len(crits)} critiques · 🟠 {len(warns)} warnings)",
+        f"🧠 Bouclier : {len(load_threats(500))} menace(s) enregistrée(s)",
     ]
     if news:
         lines.append("🚨 Nouveaux (derniers) : " + ", ".join(
@@ -1482,6 +1670,7 @@ def send_daily_digest(config):
     send_telegram(config, msg)
     title = msg.splitlines()[0].replace("<b>", "").replace("</b>", "")[:60] or "netmon"
     android_notify(title, msg)
+    maybe_send_report(config, caption="🖼️ Synthèse journalière netmon")
     LAST_DIGEST["day"] = datetime.now().strftime("%Y-%m-%d")
 
 
@@ -1638,6 +1827,8 @@ def bot_respond(config, chat_id, text):
             "/unknown — nouveaux du dernier scan\n"
             "/recent — 5 derniers scans\n"
             "/events — dernières alertes IDS\n"
+            "/threats — dernières menaces du bouclier 🧠\n"
+            "/shield — état du bouclier heuristique 24/7\n"
             "/info <ip> — dossier détaillé d'un appareil 🕵️\n"
             "/tip — conseils de sécurité\n"
             "/analyse — analyse complète du réseau\n"
@@ -1788,6 +1979,33 @@ def bot_respond(config, chat_id, text):
             lines.append(f"• <code>{ip}</code> {vendor}{typ}{tag}{last}")
         more = f"\n... et {len(devices) - 15} autres" if len(devices) > 15 else ""
         send_telegram(config, f"📱 <b>{len(devices)} appareil(s) connu(s)</b>\n" + "\n".join(lines) + more)
+    elif cmd in ("/threats", "/menaces"):
+        threats = load_threats(12)
+        if not threats:
+            send_telegram(config, "🛡️ Bouclier : aucune menace détectée pour l'instant.")
+        else:
+            lines = ["🧠 <b>Bouclier netmon — dernières menaces</b>"]
+            for t in threats[:12]:
+                icon = ("🔴" if t.get("level") == "CRIT"
+                        else "🟠" if t.get("level") == "WARN" else "🔵")
+                lines.append(f"{icon} <b>{html.escape(str(t.get('level')))}</b> "
+                             f"{html.escape(str(t.get('msg')))}")
+                lines.append(f"   <i>{html.escape(str(t.get('ts', '')))}</i>")
+            send_telegram(config, "\n".join(lines))
+    elif cmd == "/shield":
+        s = get_shield(config)
+        st = s.stats
+        send_telegram(config, (
+            "🛡️ <b>Bouclier heuristique netmon</b>\n"
+            f"État : {'actif' if s.cfg.get('enabled', True) else 'inactif'}\n"
+            f"Paquets analysés : {st.get('packets', 0)}\n"
+            f"TCP / UDP / DNS / ARP / DHCP : {st.get('tcp', 0)} / {st.get('udp', 0)}"
+            f" / {st.get('dns', 0)} / {st.get('arp', 0)} / {st.get('dhcp', 0)}\n"
+            f"Évènements : {st.get('events', 0)}\n"
+            f"Menaces enregistrées : {len(load_threats(200))}\n"
+            "Détecteurs : scan, scan furtif, balise C2, tunneling DNS, "
+            "ARP/DHCP pirate, MAC aléatoire, dérive TTL/hostname, recon mDNS/SSDP."
+        ))
     elif cmd == "/events":
         evts = [e for h in load_history(10) for e in h.get("ids", [])]
         if not evts:
@@ -1896,7 +2114,7 @@ def bot_respond(config, chat_id, text):
         send_telegram(config, "📊 <b>Analyse réseau</b>\n" + network_context(config) + "\n\n" + network_tips(config))
     elif cmd in ("/aide",):
         send_telegram(config, "🤖 <b>netmon — aide</b>\n"
-                      "/status /devices /info <ip> /events /scan /export /tip /analyse\n"
+                      "/status /devices /info <ip> /events /threats /shield /scan /export /tip /analyse\n"
                       "Ou écris en français : « combien d'appareils », « conseil sécurité », « ports à risque »…")
     elif not text.startswith("/"):
         send_telegram(config, chat_reply(config, text))
@@ -2180,8 +2398,74 @@ def _pcap_records(data, endian):
         off += incl
 
 
+def _parse_arp_packet(payload):
+    """Décode une trame ARP → {proto, src, arp_mac, arp_target, arp_op}."""
+    if len(payload) < 28:
+        return None
+    try:
+        htype, ptype, _hlen, _plen, op = struct.unpack("!HHBBH", payload[:8])
+    except struct.error:
+        return None
+    if htype != 1 or ptype != 0x0800:
+        return None
+    mac = ":".join(f"{b:02X}" for b in payload[8:14])
+    return {
+        "proto": "arp",
+        "src": socket.inet_ntoa(payload[14:18]),
+        "arp_mac": mac,
+        "arp_target": socket.inet_ntoa(payload[24:28]),
+        "arp_op": op,
+    }
+
+
+def _dns_query_name(payload):
+    """Nom interrogé dans une requête DNS ('' si illisible)."""
+    if len(payload) < 13:
+        return ""
+    off, labels = 12, []
+    while off < len(payload):
+        length = payload[off]
+        if length == 0 or (length & 0xC0):
+            break
+        off += 1
+        if off + length > len(payload):
+            break
+        labels.append(payload[off:off + length].decode("utf-8", "ignore"))
+        off += length
+        if len(labels) > 20:
+            break
+    return ".".join(labels)
+
+
+def _dhcp_server_id(payload):
+    """Option 54 (identifiant de serveur) d'un paquet DHCP ('' si absente)."""
+    if len(payload) < 240 or payload[236:240] != b"\x63\x82\x53\x63":
+        return ""
+    off = 240
+    while off < len(payload):
+        code = payload[off]
+        if code == 0:
+            off += 1
+            continue
+        if code == 255 or off + 1 >= len(payload):
+            break
+        size = payload[off + 1]
+        value = payload[off + 2:off + 2 + size]
+        if code == 54 and size == 4:
+            return socket.inet_ntoa(value)
+        off += 2 + size
+    return ""
+
+
 def _parse_pcap_packet(pkt, linktype):
-    """Extrait (src, dst, sport, dport, flags) d'un paquet TCP, sinon None."""
+    """Décode un paquet → dict selon le protocole, sinon None.
+
+    TCP   : {proto, src, dst, sport, dport, flags}
+    UDP   : {proto: "udp", ...}
+    DNS   : {proto: "dns", ..., qname}
+    DHCP  : {proto: "dhcp", ..., server_id}
+    ARP   : {proto: "arp", src, arp_mac, arp_target, arp_op}
+    """
     if linktype == PCAP_LINKTYPE_ETHERNET:
         if len(pkt) < 14:
             return None
@@ -2190,6 +2474,8 @@ def _parse_pcap_packet(pkt, linktype):
         while ethertype == 0x8100 and len(pkt) >= off + 4:
             ethertype = struct.unpack("!H", pkt[off + 2:off + 4])[0]
             off += 4
+        if ethertype == 0x0806:
+            return _parse_arp_packet(pkt[off:])
         if ethertype not in (0x0800, 0x86DD):
             return None
         ip = pkt[off:]
@@ -2202,7 +2488,7 @@ def _parse_pcap_packet(pkt, linktype):
         if len(ip) < 24:
             return None
         ihl = (ip[0] & 0x0F) * 4
-        if ihl < 20 or len(ip) < ihl + 14:
+        if ihl < 20 or len(ip) < ihl + 8:
             return None
         proto = ip[9]
         src = socket.inet_ntoa(ip[12:16])
@@ -2217,18 +2503,49 @@ def _parse_pcap_packet(pkt, linktype):
         l4 = ip[40:]
     else:
         return None
-    if proto != 6:
-        return None
-    sport, dport = struct.unpack("!HH", l4[:4])
-    return {"src": src, "dst": dst, "sport": sport,
-            "dport": dport, "flags": l4[13]}
+
+    if proto == 6:
+        if len(l4) < 14:
+            return None
+        sport, dport = struct.unpack("!HH", l4[:4])
+        return {"proto": "tcp", "src": src, "dst": dst, "sport": sport,
+                "dport": dport, "flags": l4[13]}
+
+    if proto == 17:
+        if len(l4) < 8:
+            return None
+        sport, dport = struct.unpack("!HH", l4[:4])
+        payload = l4[8:]
+        base = {"src": src, "dst": dst, "sport": sport, "dport": dport}
+        if 53 in (sport, dport):
+            name = _dns_query_name(payload)
+            if name:
+                return {"proto": "dns", **base, "qname": name}
+        if 67 in (sport, dport) or 68 in (sport, dport):
+            server = _dhcp_server_id(payload)
+            if server:
+                return {"proto": "dhcp", **base, "server_id": server}
+        return {"proto": "udp", **base}
+
+    return None
 
 
 def _passive_observe(pkt, config, own):
-    """Détecte un balayage de ports (beaucoup de SYN vers des ports distincts)."""
+    """Alimente le bouclier, puis détecte les scans (vue « Activité »)."""
     if not pkt:
         return
-    flags = pkt["flags"]
+
+    # 1) bouclier heuristique : tous les protocoles décodés
+    try:
+        for event in get_shield(config).observe_packet(pkt, own):
+            handle_threat(config, event, source="pcapdroid")
+    except Exception as exc:
+        print(f"[!] Bouclier (paquet) : {exc}")
+
+    # 2) détection historique des scans de ports (dashboard passif)
+    if pkt.get("proto") != "tcp":
+        return
+    flags = pkt.get("flags") or 0
     if not (flags & 0x02) or (flags & 0x10):  # SYN sans ACK uniquement
         return
     src = pkt["src"]
@@ -2262,15 +2579,6 @@ def _passive_observe(pkt, config, own):
     }
     append_passive(event)
     print(f"[!] SCAN PASSIF depuis {src} → {event['dst']} ({len(ports)} ports)")
-    if (config.get("pcapdroid") or {}).get("alert", True):
-        sample = ", ".join(str(p) for p in ports[:10])
-        send_telegram(config, (
-            "📡 <b>Scan de ports détecté (PCAPdroid)</b>\n"
-            f"📍 Source : <code>{html.escape(src)}</code>\n"
-            f"🎯 Cible : <code>{html.escape(event['dst'])}</code>\n"
-            f"🔢 {len(ports)} ports balayés : {html.escape(sample)}…\n"
-            f"🕐 {event['ts']}"
-        ))
 
 
 def _pcap_collector_loop(config):
@@ -3342,6 +3650,7 @@ PAGE = """<!doctype html>
     <button class="tab" data-tab="devices" type="button">🕵️ Appareils</button>
     <button class="tab" data-tab="activity" type="button">📈 Activité</button>
     <button class="tab" data-tab="analysis" type="button">🔬 Analyse</button>
+    <button class="tab" data-tab="shield" type="button">🛡️ Bouclier</button>
     <button class="tab" data-tab="ports" type="button">📖 Ports</button>
   </nav>
 
@@ -3478,6 +3787,19 @@ PAGE = """<!doctype html>
     </div>
 
     <p class="muted" style="margin-top:14px">💡 Règle simple : un port ouvert sur le <b>Wi-Fi local</b> est moins grave que le même port <b>accessible depuis Internet</b>. En cas de doute, ferme le service ou change son mot de passe.</p>
+  </section>
+
+  <section class="panel" data-tab="shield">
+    <div class="panel-head">
+      <div>
+        <p class="eyebrow">BOUCLIER 24/7</p>
+        <h2>🛡️ Signaux faibles &amp; menaces</h2>
+      </div>
+      <div class="toolbar"><span id="shieldStats" class="badge type">—</span></div>
+    </div>
+    <p class="muted">Détection continue : scans furtifs, balises C2, tunneling DNS,
+      ARP/DHCP pirates, usurpation de MAC, dérive d'empreinte, reconnaissance mDNS/SSDP.</p>
+    <div id="threatsWrap"><p class="muted">Chargement…</p></div>
   </section>
 
   <section class="panel" data-tab="activity">
@@ -3960,6 +4282,32 @@ $("hpRefresh")?.addEventListener("click", () => { renderScanOrigin(); loadHoneyp
 $("pcapStart")?.addEventListener("click", () => pcapControl("start"));
 $("pcapStop")?.addEventListener("click", () => pcapControl("stop"));
 
+async function loadThreats() {
+  const wrap = $("threatsWrap");
+  if (!wrap) return;
+  try {
+    const res = await fetch("/api/threats", { cache: "no-store" });
+    const data = await res.json();
+    const st = data.shield || {};
+    const badge = $("shieldStats");
+    if (badge) badge.textContent = (st.packets || 0) + " paquets · " + (st.events || 0) + " alertes";
+    const list = data.threats || [];
+    if (!list.length) {
+      wrap.innerHTML = '<p class="muted">Aucune menace détectée. 🎉</p>';
+      return;
+    }
+    wrap.innerHTML = list.map(t => {
+      const lvl = (t.level || "INFO").toUpperCase();
+      const color = lvl === "CRIT" ? "#f87171" : (lvl === "WARN" ? "#fbbf24" : "#38bdf8");
+      const msg = String(t.msg || "").replace(/[<>&]/g, c => ({"<":"&lt;",">":"&gt;","&":"&amp;"}[c]));
+      return '<div style="display:flex;gap:12px;align-items:baseline;padding:9px 0;border-bottom:1px solid #22303f">'
+        + '<span style="color:' + color + ';font-weight:700;min-width:52px">' + lvl + '</span>'
+        + '<span style="flex:1">' + msg + '</span>'
+        + '<span class="muted" style="white-space:nowrap">' + (t.ts || "") + '</span></div>';
+    }).join("");
+  } catch (e) { console.error(e); }
+}
+
 function renderAll() {
   renderStats();
   renderDevices();
@@ -4284,6 +4632,7 @@ async function loadState() {
     loadDiagnostics();
     loadHoneypot();
     loadPassive();
+    loadThreats();
   } catch (e) {
     console.error(e);
   }
@@ -4650,6 +4999,9 @@ class WebHandler(BaseHTTPRequestHandler):
                 "online": last.get("online"),
                 "new_last": len(last.get("new", [])),
                 "ids_events": len([e for h in load_history(10) for e in h.get("ids", [])]),
+                "threats": len(load_threats(200)),
+                "shield": (get_shield().stats.get("events", 0)
+                           if get_shield() else 0),
             }, ensure_ascii=False).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -4670,6 +5022,20 @@ class WebHandler(BaseHTTPRequestHandler):
                 events.extend(h.get("ids", []))
             body = json.dumps(
                 {"ok": True, "events": events[-50:]}, ensure_ascii=False
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(body)
+        elif path.startswith("/api/threats"):
+            try:
+                shield = get_shield(load_config())
+                payload = {**shield.stats, "enabled": shield.cfg.get("enabled", True)}
+            except Exception:
+                payload = {"enabled": False}
+            body = json.dumps(
+                {"ok": True, "threats": load_threats(200), "shield": payload},
+                ensure_ascii=False,
             ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -4971,6 +5337,18 @@ def cli_events():
         print(f"{icon} [{e.get('level')}] {e.get('msg')}")
 
 
+def cli_threats():
+    """Affiche les dernières menaces détectées par le bouclier."""
+    threats = load_threats(20)
+    if not threats:
+        print("✅ Bouclier : aucune menace enregistrée — réseau calme.")
+        return
+    for t in threats:
+        icon = ("🔴" if t.get("level") == "CRIT"
+                else "🟠" if t.get("level") == "WARN" else "🔵")
+        print(f"{icon} [{t.get('level')}] {t.get('ts', '')} — {t.get('msg')}")
+
+
 def cli_export(kind):
     """Exporte la base des appareils (csv/json) et affiche le chemin."""
     EXPORT_DIR.mkdir(parents=True, exist_ok=True)
@@ -5000,6 +5378,8 @@ def main():
                         help="résumé de l'état (console)")
     parser.add_argument("--events", action="store_true",
                         help="dernières alertes IDS (console)")
+    parser.add_argument("--threats", action="store_true",
+                        help="dernières menaces du bouclier (console)")
     parser.add_argument("--export", choices=["csv", "json"],
                         help="exporte la base des appareils")
     parser.add_argument("--test-telegram", action="store_true",
@@ -5007,7 +5387,8 @@ def main():
     args = parser.parse_args()
 
     if not any([args.scan, args.baseline, args.daemon, args.bot, args.web,
-                args.status, args.events, args.export, args.test_telegram]):
+                args.status, args.events, args.threats, args.export,
+                args.test_telegram]):
         parser.print_help()
         return
 
@@ -5016,6 +5397,9 @@ def main():
         return
     if args.events:
         cli_events()
+        return
+    if args.threats:
+        cli_threats()
         return
     if args.export:
         cli_export(args.export)
