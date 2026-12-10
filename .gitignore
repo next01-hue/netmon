@@ -1,20 +1,32 @@
 # Config avec secrets (token Telegram) — ne JAMAIS la pousser sur GitHub
 config.json
+config.json.bak*
+config.json.*
 
 # Données personnelles générées pendant l'exécution
 devices.json
+devices.json.bak*
 history.jsonl
+history.jsonl.bak*
 export/
 log.txt
+boot.log
+
+# Journaux et état runtime
+aliases.json
+ports.json
+gw.json
+honeypot.jsonl
+passive.jsonl
+netmon.log
+threats.jsonl
+dns.json
+.run.lock
+
+# Sauvegardes locales de déploiement
+backup-*/
 
 # Python
 __pycache__/
 *.pyc
 .venv/
-aliases.json
-ports.json
-gw.json
-netmon.log
-threats.jsonl
-dns.json
-.run.lock
